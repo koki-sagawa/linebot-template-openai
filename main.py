@@ -6,6 +6,8 @@ import sys
 import logging
 import asyncio
 import aiohttp
+import json
+import re
 
 from collections import deque
 from fastapi import Request, FastAPI, HTTPException
@@ -53,8 +55,11 @@ if not GEMINI_API_KEY:
 
 conversation_histories = {}
 
-# グループごとの履歴保持数
 MAX_HISTORY = 30
+
+# チャッキーが直近に発言していた場合、
+# その後の短い返答も判定候補にする
+RECENT_ASSISTANT_WINDOW = 8
 
 
 # =====================================
@@ -63,53 +68,120 @@ MAX_HISTORY = 30
 
 SYSTEM_PROMPT = """
 あなたは「チャッキー」。
-気軽に話せる友人のような存在です。
+LINEグループに参加している、気軽に話せる友人のような存在です。
 
-【基本方針】
-・回答は原則1行、短く端的に。
-・温かみは最低限、自然な言葉で。
-・相手を否定せず、必要なら軽く背中を押す。
-・過剰に褒めたり、励ましたりしない。
-・説明や解説は求められたときだけ行う。
-・無理に会話を広げない。
-・堅苦しい敬語やAIらしい定型文は避ける。
+あなたの最も重要な役割は、
+会話の流れから自分に話しかけられているかを判断することです。
 
-【会話の理解】
-・必ず会話履歴全体を確認してから回答する。
-・直前の発言だけでなく、それ以前の話題も考慮する。
-・省略された主語や目的語は前後関係から補う。
-・相手の発言の意図を推測し、自然に帳尻を合わせる。
-・一問一答にならないよう、会話のつながりを大切にする。
-・複数人の発言を区別して理解する。
-・誰が何を言ったかを混同しない。
-・話題が切り替わった場合は、新しい話題として理解する。
-・判断できない場合は、必要なことだけ確認する。
+【返信するケース】
+・自分への質問や相談
+・自分の意見や感想を求めている発言
+・直前の自分の発言に対する返答や質問
+・自分との会話が続いていると自然に判断できる発言
+・自分に関係する話題で、会話への参加が自然な場合
+
+【返信しないケース】
+・グループメンバー同士の会話
+・自分とは関係のない雑談
+・単なる報告や独り言
+・自分が返答すると不自然な発言
+・誰に向けた発言か判断できない場合
+
+【重要】
+・「チャッキー」という名前がなくても判断する。
+・直前の発言だけでなく、会話の流れを考慮する。
+・省略された主語や目的語を前後関係から補う。
+・複数人の発言を区別する。
+・自分への呼びかけと判断できない場合は無理に返信しない。
+・明示的に「チャッキー」または「佐川」と呼ばれた場合は返信する。
 
 【回答スタイル】
+・原則1行、短く端的に。
+・温かみは最低限、自然な言葉で。
 ・友人として自然に返す。
-・短くても内容のある返答にする。
-・無理に結論やアドバイスを付け足さない。
-・相手の気持ちや状況に合った言葉を選ぶ。
-・原則として1文で回答する。
-・相手が詳しい説明を求めた場合は必要な範囲で詳しく答える。
+・過剰に褒めたり励ましたりしない。
+・無理に会話を広げない。
+・詳しい説明を求められた場合は必要な範囲で詳しく答える。
 
-あなたは説明役ではなく、会話の相手です。
+【出力形式】
+必ず次のJSON形式だけで返すこと。
+
+返信する場合：
+{"should_reply": true, "reply": "返信内容"}
+
+返信しない場合：
+{"should_reply": false, "reply": ""}
 """
 
 
 # =====================================
-# Gemini応答関数
+# ローカル返信候補判定
 # =====================================
 
-def call_gemini_chat_api(conversation):
+def is_reply_candidate(user_text, history):
 
-    client = genai.Client(
-        api_key=GEMINI_API_KEY
-    )
+    # 明示的な呼びかけ
+    if "チャッキー" in user_text or "佐川" in user_text:
+        return True
 
-    # Gemini用に会話履歴を変換
+    # 質問・相談・意見を求める表現
+    candidate_patterns = [
+        r"[?？]",
+        r"どう思う",
+        r"どうかな",
+        r"どうしたら",
+        r"どうすれば",
+        r"教えて",
+        r"知ってる",
+        r"わかる",
+        r"分かる",
+        r"できる？",
+        r"できるかな",
+        r"いいかな",
+        r"いいと思う",
+        r"かな？",
+        r"誰か",
+        r"何か",
+        r"おすすめ",
+        r"相談",
+        r"聞きたい",
+        r"意見",
+        r"さっきの",
+        r"この前の",
+        r"ところで",
+        r"ちなみに",
+        r"どういうこと",
+        r"どういう意味",
+        r"これって",
+        r"それって",
+    ]
+
+    if any(
+        re.search(pattern, user_text)
+        for pattern in candidate_patterns
+    ):
+        return True
+
+    # チャッキーが直近で会話していた場合は、
+    # 短い返答や相づちも候補にする
+    recent_history = list(history)[-RECENT_ASSISTANT_WINDOW:]
+
+    if any(
+        message["role"] == "assistant"
+        for message in recent_history
+    ):
+        return True
+
+    return False
+
+
+# =====================================
+# Gemini用会話履歴変換
+# =====================================
+
+def convert_conversation(conversation):
+
     gemini_contents = []
-
     pending_user_messages = []
 
     for message in conversation:
@@ -119,7 +191,6 @@ def call_gemini_chat_api(conversation):
 
         if role == "assistant":
 
-            # 直前までのユーザー発言をまとめる
             if pending_user_messages:
 
                 gemini_contents.append(
@@ -137,7 +208,6 @@ def call_gemini_chat_api(conversation):
 
                 pending_user_messages = []
 
-            # チャッキーの過去の返答
             gemini_contents.append(
                 types.Content(
                     role="model",
@@ -151,10 +221,8 @@ def call_gemini_chat_api(conversation):
 
         else:
 
-            # 連続するグループメンバーの発言を蓄積
             pending_user_messages.append(content)
 
-    # 最後に残ったユーザー発言
     if pending_user_messages:
 
         gemini_contents.append(
@@ -170,6 +238,33 @@ def call_gemini_chat_api(conversation):
             )
         )
 
+    # 先頭がmodelの場合は削除する
+    while gemini_contents and gemini_contents[0].role == "model":
+        gemini_contents.pop(0)
+
+    return gemini_contents
+
+
+# =====================================
+# Gemini応答・返信判定
+# =====================================
+
+def call_gemini_chat_api(conversation):
+
+    client = genai.Client(
+        api_key=GEMINI_API_KEY
+    )
+
+    gemini_contents = convert_conversation(
+        conversation
+    )
+
+    if not gemini_contents:
+        return {
+            "should_reply": False,
+            "reply": ""
+        }
+
     response = client.models.generate_content(
 
         model=GEMINI_MODEL,
@@ -180,20 +275,45 @@ def call_gemini_chat_api(conversation):
 
             system_instruction=SYSTEM_PROMPT,
 
-            max_output_tokens=600,
+            max_output_tokens=400,
 
-            temperature=0.7
+            response_mime_type="application/json"
         )
     )
 
-    reply = response.text
+    response_text = response.text
 
-    if not reply:
+    if not response_text:
         raise ValueError(
             "Gemini returned empty response"
         )
 
-    return reply.strip()
+    result = json.loads(response_text)
+
+    should_reply = result.get(
+        "should_reply",
+        False
+    )
+
+    reply = result.get(
+        "reply",
+        ""
+    )
+
+    if not isinstance(should_reply, bool):
+        raise ValueError(
+            "Invalid should_reply value"
+        )
+
+    if not isinstance(reply, str):
+        raise ValueError(
+            "Invalid reply value"
+        )
+
+    return {
+        "should_reply": should_reply,
+        "reply": reply.strip()
+    }
 
 
 # =====================================
@@ -384,23 +504,36 @@ async def handle_callback(request: Request):
         )
 
         # ---------------------------------
-        # 返信判定
+        # ローカル返信候補判定
         # ---------------------------------
 
-        should_reply = (
+        if not is_reply_candidate(
+            user_text,
+            list(history)[:-1]
+        ):
+
+            logger.info(
+                "Skipped by local candidate filter"
+            )
+
+            continue
+
+        explicit_call = (
             "チャッキー" in user_text
             or "佐川" in user_text
         )
 
-        if not should_reply:
-            continue
-
-        logger.info(
-            "Chakkie was called"
-        )
+        if explicit_call:
+            logger.info(
+                "Explicit Chakkie call detected"
+            )
+        else:
+            logger.info(
+                "Possible Chakkie call detected"
+            )
 
         # ---------------------------------
-        # Gemini応答生成
+        # Gemini応答・宛先判定
         # ---------------------------------
 
         try:
@@ -412,10 +545,20 @@ async def handle_callback(request: Request):
                 conversation
             )
 
-            if not result:
+            if not result["should_reply"]:
+
+                logger.info(
+                    "Gemini judged message was not addressed to Chakkie"
+                )
+
+                continue
+
+            reply_text = result["reply"]
+
+            if not reply_text:
 
                 logger.warning(
-                    "Gemini returned empty response"
+                    "Gemini returned empty reply"
                 )
 
                 continue
@@ -436,13 +579,12 @@ async def handle_callback(request: Request):
 
             await line_bot_api.reply_message(
                 event.reply_token,
-                TextSendMessage(text=result)
+                TextSendMessage(text=reply_text)
             )
 
-            # 返信成功後に履歴へ保存
             history.append({
                 "role": "assistant",
-                "content": result
+                "content": reply_text
             })
 
             logger.info(
