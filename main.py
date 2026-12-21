@@ -57,9 +57,24 @@ conversation_histories = {}
 
 MAX_HISTORY = 30
 
-# チャッキーが直近に発言していた場合、
-# その後の短い返答も判定候補にする
 RECENT_ASSISTANT_WINDOW = 8
+
+
+# =====================================
+# リトライ設定
+# =====================================
+
+# 初回失敗後の待機時間（秒）
+RETRY_DELAYS = [2, 5, 10]
+
+# 再試行対象のHTTPステータス
+RETRYABLE_STATUS_CODES = {
+    429,
+    500,
+    502,
+    503,
+    504
+}
 
 
 # =====================================
@@ -162,8 +177,7 @@ def is_reply_candidate(user_text, history):
     ):
         return True
 
-    # チャッキーが直近で会話していた場合は、
-    # 短い返答や相づちも候補にする
+    # チャッキーが直近で発言していた場合
     recent_history = list(history)[-RECENT_ASSISTANT_WINDOW:]
 
     if any(
@@ -238,15 +252,18 @@ def convert_conversation(conversation):
             )
         )
 
-    # 先頭がmodelの場合は削除する
-    while gemini_contents and gemini_contents[0].role == "model":
+    # 先頭がmodelの場合は削除
+    while (
+        gemini_contents
+        and gemini_contents[0].role == "model"
+    ):
         gemini_contents.pop(0)
 
     return gemini_contents
 
 
 # =====================================
-# Gemini応答・返信判定
+# Gemini API呼び出し
 # =====================================
 
 def call_gemini_chat_api(conversation):
@@ -314,6 +331,107 @@ def call_gemini_chat_api(conversation):
         "should_reply": should_reply,
         "reply": reply.strip()
     }
+
+
+# =====================================
+# 一時的なエラーか判定
+# =====================================
+
+def is_retryable_error(exc):
+
+    status_code = getattr(
+        exc,
+        "code",
+        None
+    )
+
+    if status_code is None:
+        status_code = getattr(
+            exc,
+            "status_code",
+            None
+        )
+
+    try:
+        status_code = int(status_code)
+    except (TypeError, ValueError):
+        status_code = None
+
+    if status_code in RETRYABLE_STATUS_CODES:
+        return True
+
+    # 通信切断・タイムアウトなど
+    if isinstance(
+        exc,
+        (
+            asyncio.TimeoutError,
+            TimeoutError,
+            ConnectionError,
+            aiohttp.ClientError
+        )
+    ):
+        return True
+
+    return False
+
+
+# =====================================
+# Gemini APIリトライ処理
+# =====================================
+
+async def call_gemini_with_retry(conversation):
+
+    total_attempts = len(RETRY_DELAYS) + 1
+
+    for attempt in range(total_attempts):
+
+        try:
+
+            result = await asyncio.to_thread(
+                call_gemini_chat_api,
+                conversation
+            )
+
+            return result
+
+        except Exception as exc:
+
+            # 再試行対象外なら即終了
+            if not is_retryable_error(exc):
+
+                logger.exception(
+                    "Non-retryable Gemini error"
+                )
+
+                raise
+
+            # 最大試行回数に達した場合
+            if attempt >= len(RETRY_DELAYS):
+
+                logger.exception(
+                    "Gemini retry limit reached"
+                )
+
+                raise
+
+            wait_seconds = RETRY_DELAYS[attempt]
+
+            logger.warning(
+                "Temporary Gemini error. "
+                "Retry %s/%s after %s seconds. Error: %s",
+                attempt + 1,
+                len(RETRY_DELAYS),
+                wait_seconds,
+                str(exc)
+            )
+
+            await asyncio.sleep(
+                wait_seconds
+            )
+
+    raise RuntimeError(
+        "Gemini retry process ended unexpectedly"
+    )
 
 
 # =====================================
@@ -524,10 +642,13 @@ async def handle_callback(request: Request):
         )
 
         if explicit_call:
+
             logger.info(
                 "Explicit Chakkie call detected"
             )
+
         else:
+
             logger.info(
                 "Possible Chakkie call detected"
             )
@@ -540,12 +661,15 @@ async def handle_callback(request: Request):
 
             conversation = list(history)
 
-            result = await asyncio.to_thread(
-                call_gemini_chat_api,
+            result = await call_gemini_with_retry(
                 conversation
             )
 
-            if not result["should_reply"]:
+            # 明示的な呼びかけは必ず返信対象
+            if (
+                not result["should_reply"]
+                and not explicit_call
+            ):
 
                 logger.info(
                     "Gemini judged message was not addressed to Chakkie"
