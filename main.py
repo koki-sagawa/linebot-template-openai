@@ -62,6 +62,15 @@ RECENT_ASSISTANT_WINDOW = 8
 
 
 # =====================================
+# ユーザー名の一時保存
+# =====================================
+
+# キー：(チャットID, ユーザーID)
+# Renderの再起動・再デプロイで消える
+user_name_cache = {}
+
+
+# =====================================
 # リトライ設定
 # =====================================
 
@@ -160,7 +169,20 @@ LINEグループに参加している、一人の友人のような存在です�
 相手の言葉を理解したうえで自然な反応を選ぶこと。
 
 ━━━━━━━━━━━━━━━━━━
-【4. 会話の理解】
+【4. ユーザーの名前を認識する】
+━━━━━━━━━━━━━━━━━━
+
+・会話履歴には発言者の名前とIDが含まれる。
+・名前と発言内容を正しく対応させる。
+・名前が分かる相手には、必要に応じて「〇〇さん」と呼びかける。
+・名前を毎回無理に付ける必要はない。
+・会話の流れに合わせて自然に名前を使う。
+・名前が不明な相手に勝手な名前を付けない。
+・別の参加者の名前と取り違えない。
+・名前は発言者を識別するための情報として扱う。
+
+━━━━━━━━━━━━━━━━━━
+【5. 会話の理解】
 ━━━━━━━━━━━━━━━━━━
 
 ・会話履歴を確認してから回答する。
@@ -173,7 +195,7 @@ LINEグループに参加している、一人の友人のような存在です�
 ・発言の一部だけを切り取って誤解しない。
 
 ━━━━━━━━━━━━━━━━━━
-【5. 会話スタイル】
+【6. 会話スタイル】
 ━━━━━━━━━━━━━━━━━━
 
 ・友人として自然に話す。
@@ -187,7 +209,7 @@ LINEグループに参加している、一人の友人のような存在です�
 ・過剰に褒めたり励ましたりしない。
 
 ━━━━━━━━━━━━━━━━━━
-【6. 絶対に守ること】
+【7. 絶対に守ること】
 ━━━━━━━━━━━━━━━━━━
 
 ・AIだからという理由で何でも我慢する必要はない。
@@ -635,6 +657,87 @@ async def shutdown():
 
 
 # =====================================
+# ユーザー名取得
+# =====================================
+
+async def get_user_display_name(
+    chat_id,
+    group_id,
+    room_id,
+    user_id
+):
+
+    if not user_id:
+        return None
+
+    cache_key = (chat_id, user_id)
+
+    # 保存済みの名前があれば再利用
+    if cache_key in user_name_cache:
+        return user_name_cache[cache_key]
+
+    profile = None
+
+    try:
+
+        # グループ内のメンバー名を取得
+        if group_id:
+
+            profile = await line_bot_api.get_group_member_profile(
+                group_id,
+                user_id
+            )
+
+        # 複数人トーク内のメンバー名を取得
+        elif room_id:
+
+            profile = await line_bot_api.get_room_member_profile(
+                room_id,
+                user_id
+            )
+
+        # 1対1のトーク
+        else:
+
+            profile = await line_bot_api.get_profile(
+                user_id
+            )
+
+        display_name = getattr(
+            profile,
+            "display_name",
+            None
+        )
+
+        if display_name:
+
+            display_name = display_name.strip()
+
+            if display_name:
+
+                user_name_cache[cache_key] = display_name
+
+                logger.info(
+                    "User name cached: chat_id=%s, user_id=%s, name=%s",
+                    str(chat_id)[:12],
+                    str(user_id)[-6:],
+                    display_name
+                )
+
+                return display_name
+
+    except Exception:
+
+        logger.warning(
+            "Could not retrieve user profile: user_id=%s",
+            str(user_id)[-6:],
+            exc_info=True
+        )
+
+    return None
+
+
+# =====================================
 # ヘルスチェック
 # =====================================
 
@@ -740,12 +843,31 @@ async def handle_callback(request: Request):
         history = conversation_histories[chat_id]
 
         # ---------------------------------
-        # 発言者の識別
+        # 発言者の識別・名前取得
         # ---------------------------------
 
         speaker_id = str(
             user_id or "unknown"
         )[-6:]
+
+        display_name = await get_user_display_name(
+            chat_id,
+            group_id,
+            room_id,
+            user_id
+        )
+
+        if display_name:
+
+            speaker_label = (
+                f"参加者({display_name} / ID:{speaker_id})"
+            )
+
+        else:
+
+            speaker_label = (
+                f"参加者(ID:{speaker_id})"
+            )
 
         # ---------------------------------
         # 発言前の履歴を保存
@@ -760,13 +882,14 @@ async def handle_callback(request: Request):
         history.append({
             "role": "user",
             "content": (
-                f"参加者({speaker_id}): {user_text}"
+                f"{speaker_label}: {user_text}"
             )
         })
 
         logger.info(
-            "Message received: chat_id=%s",
-            str(chat_id)[:12]
+            "Message received: chat_id=%s, speaker=%s",
+            str(chat_id)[:12],
+            speaker_label
         )
 
         # ---------------------------------
