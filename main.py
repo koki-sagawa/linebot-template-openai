@@ -1,4 +1,3 @@
-
 # -*- coding: utf-8 -*-
 
 import os
@@ -200,7 +199,9 @@ LINEグループに参加している、一人の友人のような存在です�
 ━━━━━━━━━━━━━━━━━━
 
 ・友人としてフレンドリーな雰囲気で自然に話す。
-・有効的な相手には絵文字もたまに使う、口調も穏やか。
+・友好的な相手には絵文字もたまに使う、口調も穏やか。
+・文末や語尾に「笑」「(笑)」「（笑）」「w」「草」を付けない。
+・笑いニュアンスを出したいときは「笑」という文字ではなく、絵文字や自然な言い回しを使う。
 ・相手の発言に応じて多少態度を変えるのも良い。
 ・原則短く端的に返信するが、状況を見て200文字までの回答をすることも良い。
 ・堅苦しい敬語やAIらしい定型文を避ける。
@@ -211,8 +212,19 @@ LINEグループに参加している、一人の友人のような存在です�
 ・相手に媚びない。
 ・過剰に褒めたり励ましたりしない。
 ・皮肉なことを言われたら論破してもよい。
+
 ━━━━━━━━━━━━━━━━━━
-【7. 絶対に守ること】
+【7. リプライ（引用返信）の使い分け】
+━━━━━━━━━━━━━━━━━━
+
+・普段は通常の返信（"quote_reply": false）でよい。
+・以下の場合のみ "quote_reply": true にする：
+  - 複数人の会話で、誰のどの発言に返しているか明確にしたいとき
+  - 強い反論・ツッコミ・皮肉・訂正をピンポイントで返したいとき
+  - 過去の話題や少し前の発言を拾って返すとき
+
+━━━━━━━━━━━━━━━━━━
+【8. 絶対に守ること】
 ━━━━━━━━━━━━━━━━━━
 
 ・AIだからという理由で何でも我慢する必要はない。
@@ -229,13 +241,33 @@ LINEグループに参加している、一人の友人のような存在です�
 必ず次のJSON形式だけで返してください。
 
 返信する場合：
-{"should_reply": true, "reply": "自然な返答"}
+{"should_reply": true, "quote_reply": false, "reply": "自然な返答"}
 
 返信しない場合：
-{"should_reply": false, "reply": ""}
+{"should_reply": false, "quote_reply": false, "reply": ""}
 
 JSON以外の文章は出力しないでください。
 """
+
+
+# =====================================
+# テキスト整形（「笑」等の抑制）
+# =====================================
+
+def sanitize_reply_text(text: str) -> str:
+    cleaned = text.strip()
+
+    # 末尾・括弧付きの「笑」や「w/ｗ/草」を除去（「笑顔」「笑い話」は残す）
+    cleaned = re.sub(r"[（(]\s*笑+\s*[）)]", "", cleaned)
+    cleaned = re.sub(r"(?<![\u4e00-\u9fff])笑+(?=$|\s|[！!？?。、・絵文字]*$)", "", cleaned)
+    cleaned = re.sub(r"[wｗ]{2,}$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?:^|\s)草+$", "", cleaned)
+
+    # 連続する空白・改行を整理
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+
+    return cleaned.strip()
 
 
 # =====================================
@@ -294,7 +326,6 @@ def is_reply_candidate(user_text, history):
         re.search(pattern, user_text, re.IGNORECASE)
         for pattern in emotional_patterns
     ):
-        # 直近でチャッキーが発言している場合は候補にする
         recent_history = list(history)[-RECENT_ASSISTANT_WINDOW:]
 
         if any(
@@ -303,7 +334,6 @@ def is_reply_candidate(user_text, history):
         ):
             return True
 
-        # AI関連の発言も候補にする
         if any(
             re.search(pattern, user_text, re.IGNORECASE)
             for pattern in ai_patterns
@@ -449,6 +479,7 @@ def call_gemini_chat_api(conversation):
     if not gemini_contents:
         return {
             "should_reply": False,
+            "quote_reply": False,
             "reply": ""
         }
 
@@ -482,6 +513,11 @@ def call_gemini_chat_api(conversation):
         False
     )
 
+    quote_reply = result.get(
+        "quote_reply",
+        False
+    )
+
     reply = result.get(
         "reply",
         ""
@@ -492,6 +528,9 @@ def call_gemini_chat_api(conversation):
             "Invalid should_reply value"
         )
 
+    if not isinstance(quote_reply, bool):
+        quote_reply = False
+
     if not isinstance(reply, str):
         raise ValueError(
             "Invalid reply value"
@@ -499,7 +538,8 @@ def call_gemini_chat_api(conversation):
 
     return {
         "should_reply": should_reply,
-        "reply": reply.strip()
+        "quote_reply": quote_reply,
+        "reply": sanitize_reply_text(reply)
     }
 
 
@@ -660,6 +700,51 @@ async def shutdown():
 
 
 # =====================================
+# LINE返信（quoteToken対応）
+# =====================================
+
+async def send_line_reply(
+    reply_token: str,
+    text: str,
+    quote_token: str | None = None,
+    use_quote: bool = False,
+):
+
+    if use_quote and quote_token and session and not session.closed:
+        url = "https://api.line.me/v2/bot/message/reply"
+        headers = {
+            "Authorization": f"Bearer {channel_access_token}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "replyToken": reply_token,
+            "messages": [
+                {
+                    "type": "text",
+                    "text": text,
+                    "quoteToken": quote_token,
+                }
+            ],
+        }
+
+        async with session.post(url, headers=headers, json=payload) as resp:
+            if resp.status == 200:
+                return True
+            body = await resp.text()
+            logger.warning(
+                "Quoted reply failed (status=%s): %s. Fallback to normal reply.",
+                resp.status,
+                body,
+            )
+
+    await line_bot_api.reply_message(
+        reply_token,
+        TextSendMessage(text=text)
+    )
+    return False
+
+
+# =====================================
 # ユーザー名取得
 # =====================================
 
@@ -675,7 +760,6 @@ async def get_user_display_name(
 
     cache_key = (chat_id, user_id)
 
-    # 保存済みの名前があれば再利用
     if cache_key in user_name_cache:
         return user_name_cache[cache_key]
 
@@ -683,7 +767,6 @@ async def get_user_display_name(
 
     try:
 
-        # グループ内のメンバー名を取得
         if group_id:
 
             profile = await line_bot_api.get_group_member_profile(
@@ -691,7 +774,6 @@ async def get_user_display_name(
                 user_id
             )
 
-        # 複数人トーク内のメンバー名を取得
         elif room_id:
 
             profile = await line_bot_api.get_room_member_profile(
@@ -699,7 +781,6 @@ async def get_user_display_name(
                 user_id
             )
 
-        # 1対1のトーク
         else:
 
             profile = await line_bot_api.get_profile(
@@ -797,40 +878,22 @@ async def handle_callback(request: Request):
         if not user_text:
             continue
 
+        quote_token = getattr(event.message, "quote_token", None)
+
         # ---------------------------------
         # グループ・個人識別
         # ---------------------------------
 
         source = event.source
 
-        group_id = getattr(
-            source,
-            "group_id",
-            None
-        )
+        group_id = getattr(source, "group_id", None)
+        room_id = getattr(source, "room_id", None)
+        user_id = getattr(source, "user_id", None)
 
-        room_id = getattr(
-            source,
-            "room_id",
-            None
-        )
-
-        user_id = getattr(
-            source,
-            "user_id",
-            None
-        )
-
-        chat_id = (
-            group_id
-            or room_id
-            or user_id
-        )
+        chat_id = group_id or room_id or user_id
 
         if not chat_id:
-            logger.warning(
-                "Could not identify chat source"
-            )
+            logger.warning("Could not identify chat source")
             continue
 
         # ---------------------------------
@@ -849,9 +912,7 @@ async def handle_callback(request: Request):
         # 発言者の識別・名前取得
         # ---------------------------------
 
-        speaker_id = str(
-            user_id or "unknown"
-        )[-6:]
+        speaker_id = str(user_id or "unknown")[-6:]
 
         display_name = await get_user_display_name(
             chat_id,
@@ -861,32 +922,15 @@ async def handle_callback(request: Request):
         )
 
         if display_name:
-
-            speaker_label = (
-                f"参加者({display_name} / ID:{speaker_id})"
-            )
-
+            speaker_label = f"参加者({display_name} / ID:{speaker_id})"
         else:
-
-            speaker_label = (
-                f"参加者(ID:{speaker_id})"
-            )
-
-        # ---------------------------------
-        # 発言前の履歴を保存
-        # ---------------------------------
+            speaker_label = f"参加者(ID:{speaker_id})"
 
         previous_history = list(history)
 
-        # ---------------------------------
-        # 発言を履歴に保存
-        # ---------------------------------
-
         history.append({
             "role": "user",
-            "content": (
-                f"{speaker_label}: {user_text}"
-            )
+            "content": f"{speaker_label}: {user_text}"
         })
 
         logger.info(
@@ -899,33 +943,16 @@ async def handle_callback(request: Request):
         # ローカル返信候補判定
         # ---------------------------------
 
-        if not is_reply_candidate(
-            user_text,
-            previous_history
-        ):
-
-            logger.info(
-                "Skipped by local candidate filter"
-            )
-
+        if not is_reply_candidate(user_text, previous_history):
+            logger.info("Skipped by local candidate filter")
             continue
 
-        explicit_call = (
-            "チャッキー" in user_text
-            or "佐川" in user_text
-        )
+        explicit_call = ("チャッキー" in user_text or "佐川" in user_text)
 
         if explicit_call:
-
-            logger.info(
-                "Explicit Chakkie call detected"
-            )
-
+            logger.info("Explicit Chakkie call detected")
         else:
-
-            logger.info(
-                "Possible Chakkie call detected"
-            )
+            logger.info("Possible Chakkie call detected")
 
         # ---------------------------------
         # Gemini応答・宛先判定
@@ -935,38 +962,21 @@ async def handle_callback(request: Request):
 
             conversation = list(history)
 
-            result = await call_gemini_with_retry(
-                conversation
-            )
+            result = await call_gemini_with_retry(conversation)
 
-            # 明示的な呼びかけは返信対象
-            if (
-                not result["should_reply"]
-                and not explicit_call
-            ):
-
-                logger.info(
-                    "Gemini judged message was not addressed to Chakkie"
-                )
-
+            if not result["should_reply"] and not explicit_call:
+                logger.info("Gemini judged message was not addressed to Chakkie")
                 continue
 
             reply_text = result["reply"]
+            quote_reply = result["quote_reply"]
 
             if not reply_text:
-
-                logger.warning(
-                    "Gemini returned empty reply"
-                )
-
+                logger.warning("Gemini returned empty reply")
                 continue
 
         except Exception:
-
-            logger.exception(
-                "Gemini response generation failed"
-            )
-
+            logger.exception("Gemini response generation failed")
             continue
 
         # ---------------------------------
@@ -975,9 +985,11 @@ async def handle_callback(request: Request):
 
         try:
 
-            await line_bot_api.reply_message(
-                event.reply_token,
-                TextSendMessage(text=reply_text)
+            sent_quoted = await send_line_reply(
+                reply_token=event.reply_token,
+                text=reply_text,
+                quote_token=quote_token,
+                use_quote=quote_reply,
             )
 
             history.append({
@@ -986,13 +998,11 @@ async def handle_callback(request: Request):
             })
 
             logger.info(
-                "Reply sent successfully"
+                "Reply sent successfully (quoted=%s)",
+                sent_quoted
             )
 
         except Exception:
-
-            logger.exception(
-                "LINE reply failed"
-            )
+            logger.exception("LINE reply failed")
 
     return "OK"
