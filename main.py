@@ -477,8 +477,12 @@ def _analyze_personality_sync(user_id: str, user_name: str | None, current_profi
         for item in logs[-15:]
     )
     prompt = f"""
-以下のユーザーとの直近会話と既存プロフィールをもとに、この相手の性格・口調・興味・チャッキーとの関係性を200〜300文字程度で簡潔に更新してください。
-余計な前置きや箇条書きは避け、要約テキストのみを返してください。
+以下のユーザーとの直近会話と既存プロフィールをもとに、この相手の情報を300〜400文字程度で簡潔に更新してください。
+既存プロフィールに書かれている「確定情報（名前・漢字・あだ名・職業・居住地など）」は、訂正がない限り絶対に消さずに引き継いでください。
+余計な前置きは避け、以下の2行構成で返してください。
+
+【基本情報】呼び名・本名(漢字)・職業・その他確定事実
+【性格・関係】性格・口調・興味・チャッキーとの関係性
 
 対象ユーザー: {user_name or '不明'} (ID末尾: {str(user_id)[-6:]})
 既存のプロフィール: {current_profile or 'なし'}
@@ -490,11 +494,11 @@ def _analyze_personality_sync(user_id: str, user_name: str | None, current_profi
         model=GEMINI_MODEL,
         contents=prompt,
         config=types.GenerateContentConfig(
-            max_output_tokens=300,
+            max_output_tokens=500,
         ),
     )
     text = (response.text or "").strip()
-    return text[:400] if text else current_profile
+    return text[:600] if text else current_profile
 
 
 async def update_user_memory_after_reply(
