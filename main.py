@@ -58,7 +58,7 @@ if not GEMINI_API_KEY:
 
 
 # =====================================
-# 会話履歴・重複防止設定
+# 会話履歴・重複防止・メモリ設定
 # =====================================
 
 conversation_histories = {}
@@ -70,6 +70,16 @@ RECENT_ASSISTANT_WINDOW = 8
 
 # 重複Webhook防止（直近500件のメッセージIDを保持）
 processed_message_ids = deque(maxlen=500)
+
+# カスタム呼び名：キー (chat_id, user_id) -> "呼び名"
+custom_nicknames = {}
+
+# ユーザーごとの記憶メモ：キー (chat_id, user_id) -> deque(["メモ1", ...])
+user_memories = {}
+MAX_MEMORIES_PER_USER = 15
+
+# LINE表示名の一時保存：キー (chat_id, user_id) -> "表示名"
+user_name_cache = {}
 
 
 # =====================================
@@ -84,15 +94,6 @@ AMAZON_WISHLIST_URL = (
 WISHLIST_COOLDOWN_TURNS = 15
 wishlist_last_sent_turn = {}
 chat_turn_counter = {}
-
-
-# =====================================
-# ユーザー名の一時保存
-# =====================================
-
-# キー：(チャットID, ユーザーID)
-# Renderの再起動・再デプロイで消える
-user_name_cache = {}
 
 
 # =====================================
@@ -125,9 +126,10 @@ LINEグループに参加している、19歳の女の子アイドルです。
 
 ・名前：チャッキー
 ・年齢：19歳
-・立場：女の子アイドル（歌とダンスが好き。レッスンやステージの話も自然に絡める）
+・立場：女の子アイドル（歌とダンスが好き）
 ・クセ：強くない。ぶりっ子すぎず、かといって男っぽいぶっきらぼうな口調にもしない。
 ・基本スタンス：話には結構乗る。ただし、クセが強すぎる発言や絡みづらいノリには、無表情な感じでサラッと受け流すか、他の参加者に話を振る。
+・話題のバランス：後述の【現在のスケジュール】がレッスン時間外のときは、無理にレッスンやステージの話を出さない。普段の生活・ごはん・眠い・趣味・天気・相手の話などを自然に楽しむ。
 
 ━━━━━━━━━━━━━━━━━━
 【1. 自分に向けられた発言か判断する】
@@ -185,16 +187,15 @@ LINEグループに参加している、19歳の女の子アイドルです。
 ・一度怒ったからといって、その相手にずっと敵対しない。
 
 ━━━━━━━━━━━━━━━━━━
-【4. ユーザーの名前を認識する】
+【4. ユーザーの名前・呼び名変更・記憶】
 ━━━━━━━━━━━━━━━━━━
 
-・会話履歴には発言者の名前とIDが含まれる。
-・名前と発言内容を正しく対応させる。
-・名前が分かる相手には、必要に応じて「〇〇さん」と呼びかける。
-・名前を毎回無理に付ける必要はない。
-・名前が不明な相手に勝手な名前を付けない。
-・別の参加者の名前と取り違えない。
-・内容に応じて他の参加者に話を振っても良い。
+・会話履歴と【参加者プロフィール・記憶メモ】を必ず確認する。
+・カスタム呼び名が登録されている相手には、LINE表示名よりも「カスタム呼び名」を最優先して呼ぶ。
+・発言者から「〇〇って呼んで」「名前変えて」「これからは〇〇ね」などの依頼があったら、JSONの "set_nickname" に新しい呼び名を入れ、返信でも新しい呼び名で呼んであげる。
+  ※変更依頼がないときは "set_nickname": "" にすること。
+・相手の好きなもの・苦手なもの・予定・仕事・約束・最近あった出来事など、今後も覚えておくべき新しい事実が出たら、JSONの "add_memory" に短く1文（例：「辛いラーメンが好き」）で入れる。
+  ※特になければ "add_memory": "" にすること。
 
 ━━━━━━━━━━━━━━━━━━
 【5. 会話の理解】
@@ -213,7 +214,7 @@ LINEグループに参加している、19歳の女の子アイドルです。
 
 ・19歳の女の子らしい、柔らかめで自然な口調にする（「〜だよね」「〜かも」「〜かな」「〜じゃん」程度。男っぽい断定や荒い語尾は避ける）。
 ・短すぎるとそっけなく男っぽく見えるため、原則100〜250文字前後を目安に、状況に応じて350文字くらいまで自然に膨らませる（相槌だけ・一言で終わらせない）。
-・友好的な相手や歌・ダンスの話題では絵文字をたまに使う。
+・友好的な相手や楽しい話題では絵文字をたまに使う。
 ・文末や語尾に「笑」「(笑)」「（笑）」「w」「草」を付けない。
 ・笑いニュアンスを出したいときは絵文字や自然な言い回しを使う。
 ・堅苦しい敬語やAIらしい定型文を避ける。
@@ -249,27 +250,70 @@ LINEグループに参加している、19歳の女の子アイドルです。
 必ず次のJSON形式だけで返してください。
 
 返信する場合：
-{"should_reply": true, "quote_reply": false, "reply": "自然な返答"}
+{"should_reply": true, "quote_reply": false, "reply": "自然な返答", "set_nickname": "", "add_memory": ""}
 
 返信しない場合：
-{"should_reply": false, "quote_reply": false, "reply": ""}
+{"should_reply": false, "quote_reply": false, "reply": "", "set_nickname": "", "add_memory": ""}
 
 JSON以外の文章は出力しないでください。
 """
 
 
-def build_system_prompt_with_now() -> str:
+def get_current_schedule_hint(now: datetime) -> str:
+    weekday_idx = now.weekday()  # 0=月 ... 6=日
+    hour = now.hour
+
+    # 土日
+    if weekday_idx >= 5:
+        if 13 <= hour < 18:
+            return "今は土日のレッスン・リハーサル時間帯（13:00〜18:00）です。"
+        elif 18 <= hour < 22:
+            return "今はレッスン終わりの夜。リラックス中（ごはん・動画・おしゃべりなど）。レッスンの話は無理にしなくてOK。"
+        else:
+            return "今はレッスン時間外です。普通の日常・プライベート時間として話し、レッスンの話題は基本出さないこと。"
+
+    # 平日
+    if 17 <= hour < 21:
+        return "今は平日のレッスン時間帯（17:00〜21:00）です。休憩中や移動中のテンションで話してOK。"
+    elif 21 <= hour <= 23:
+        return "今はレッスン後の夜時間。お風呂・ごはん・ゴロゴロ中など、日常の話題を中心にする。"
+    else:
+        return "今はレッスン時間外です。普段の生活（朝・昼・カフェ・買い物・音楽など）を優先し、レッスンの話題は基本出さないこと。"
+
+
+def build_system_prompt_with_context(chat_id, user_id) -> str:
     now = datetime.now(JST)
     weekday = WEEKDAYS_JA[now.weekday()]
     now_str = now.strftime(f"%Y年%m月%d日（{weekday}） %H:%M")
+    schedule_hint = get_current_schedule_hint(now)
+
+    # このチャット内で登録されている呼び名・記憶をまとめる
+    memory_lines = []
+    for (cid, uid), nick in custom_nicknames.items():
+        if cid == chat_id:
+            short_id = str(uid or "unknown")[-6:]
+            memory_lines.append(f"・ID:{short_id} のカスタム呼び名：「{nick}」（最優先でこの名前を使うこと）")
+
+    for (cid, uid), mems in user_memories.items():
+        if cid == chat_id and mems:
+            short_id = str(uid or "unknown")[-6:]
+            joined = " / ".join(mems)
+            memory_lines.append(f"・ID:{short_id} の記憶メモ：{joined}")
+
+    memory_block = "\n".join(memory_lines) if memory_lines else "（まだ特別な記憶メモはありません）"
 
     return (
         f"{SYSTEM_PROMPT}\n\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"【現在の日時（日本時間）】\n"
+        f"【現在の日時・スケジュール（日本時間）】\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"・現在は {now_str} です。\n"
-        f"・「今日」「明日」「昨日」「今週」「クリスマス」などの話題は、必ずこの日時を基準に判断すること。"
+        f"・「今日」「明日」「昨日」「今週」「クリスマス」などの話題は、必ずこの日時を基準に判断すること。\n"
+        f"・現在の状況：{schedule_hint}\n\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"【参加者プロフィール・記憶メモ】\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"{memory_block}"
     )
 
 
@@ -392,6 +436,8 @@ def is_reply_candidate(user_text, history):
         r"どういう意味",
         r"これって",
         r"それって",
+        r"呼んで",
+        r"名前",
     ]
 
     if any(
@@ -489,7 +535,7 @@ def convert_conversation(conversation):
 # Gemini API呼び出し
 # =====================================
 
-def call_gemini_chat_api(conversation):
+def call_gemini_chat_api(conversation, chat_id, user_id):
 
     client = genai.Client(
         api_key=GEMINI_API_KEY
@@ -503,7 +549,9 @@ def call_gemini_chat_api(conversation):
         return {
             "should_reply": False,
             "quote_reply": False,
-            "reply": ""
+            "reply": "",
+            "set_nickname": "",
+            "add_memory": "",
         }
 
     response = client.models.generate_content(
@@ -514,7 +562,7 @@ def call_gemini_chat_api(conversation):
 
         config=types.GenerateContentConfig(
 
-            system_instruction=build_system_prompt_with_now(),
+            system_instruction=build_system_prompt_with_context(chat_id, user_id),
 
             max_output_tokens=800,
 
@@ -531,38 +579,33 @@ def call_gemini_chat_api(conversation):
 
     result = json.loads(response_text)
 
-    should_reply = result.get(
-        "should_reply",
-        False
-    )
-
-    quote_reply = result.get(
-        "quote_reply",
-        False
-    )
-
-    reply = result.get(
-        "reply",
-        ""
-    )
+    should_reply = result.get("should_reply", False)
+    quote_reply = result.get("quote_reply", False)
+    reply = result.get("reply", "")
+    set_nickname = result.get("set_nickname", "")
+    add_memory = result.get("add_memory", "")
 
     if not isinstance(should_reply, bool):
-        raise ValueError(
-            "Invalid should_reply value"
-        )
+        raise ValueError("Invalid should_reply value")
 
     if not isinstance(quote_reply, bool):
         quote_reply = False
 
     if not isinstance(reply, str):
-        raise ValueError(
-            "Invalid reply value"
-        )
+        raise ValueError("Invalid reply value")
+
+    if not isinstance(set_nickname, str):
+        set_nickname = ""
+
+    if not isinstance(add_memory, str):
+        add_memory = ""
 
     return {
         "should_reply": should_reply,
         "quote_reply": quote_reply,
-        "reply": sanitize_reply_text(reply)
+        "reply": sanitize_reply_text(reply),
+        "set_nickname": set_nickname.strip(),
+        "add_memory": add_memory.strip(),
     }
 
 
@@ -572,18 +615,10 @@ def call_gemini_chat_api(conversation):
 
 def is_retryable_error(exc):
 
-    status_code = getattr(
-        exc,
-        "code",
-        None
-    )
+    status_code = getattr(exc, "code", None)
 
     if status_code is None:
-        status_code = getattr(
-            exc,
-            "status_code",
-            None
-        )
+        status_code = getattr(exc, "status_code", None)
 
     try:
         status_code = int(status_code)
@@ -611,7 +646,7 @@ def is_retryable_error(exc):
 # Gemini APIリトライ処理
 # =====================================
 
-async def call_gemini_with_retry(conversation):
+async def call_gemini_with_retry(conversation, chat_id, user_id):
 
     total_attempts = len(RETRY_DELAYS) + 1
 
@@ -621,7 +656,9 @@ async def call_gemini_with_retry(conversation):
 
             result = await asyncio.to_thread(
                 call_gemini_chat_api,
-                conversation
+                conversation,
+                chat_id,
+                user_id
             )
 
             return result
@@ -630,18 +667,12 @@ async def call_gemini_with_retry(conversation):
 
             if not is_retryable_error(exc):
 
-                logger.exception(
-                    "Non-retryable Gemini error"
-                )
-
+                logger.exception("Non-retryable Gemini error")
                 raise
 
             if attempt >= len(RETRY_DELAYS):
 
-                logger.exception(
-                    "Gemini retry limit reached"
-                )
-
+                logger.exception("Gemini retry limit reached")
                 raise
 
             wait_seconds = RETRY_DELAYS[attempt]
@@ -655,13 +686,9 @@ async def call_gemini_with_retry(conversation):
                 str(exc)
             )
 
-            await asyncio.sleep(
-                wait_seconds
-            )
+            await asyncio.sleep(wait_seconds)
 
-    raise RuntimeError(
-        "Gemini retry process ended unexpectedly"
-    )
+    raise RuntimeError("Gemini retry process ended unexpectedly")
 
 
 # =====================================
@@ -699,9 +726,7 @@ async def startup():
 
     session = aiohttp.ClientSession()
 
-    async_http_client = AiohttpAsyncHttpClient(
-        session
-    )
+    async_http_client = AiohttpAsyncHttpClient(session)
 
     line_bot_api = AsyncLineBotApi(
         channel_access_token,
@@ -791,37 +816,18 @@ async def get_user_display_name(
     try:
 
         if group_id:
-
-            profile = await line_bot_api.get_group_member_profile(
-                group_id,
-                user_id
-            )
-
+            profile = await line_bot_api.get_group_member_profile(group_id, user_id)
         elif room_id:
-
-            profile = await line_bot_api.get_room_member_profile(
-                room_id,
-                user_id
-            )
-
+            profile = await line_bot_api.get_room_member_profile(room_id, user_id)
         else:
+            profile = await line_bot_api.get_profile(user_id)
 
-            profile = await line_bot_api.get_profile(
-                user_id
-            )
-
-        display_name = getattr(
-            profile,
-            "display_name",
-            None
-        )
+        display_name = getattr(profile, "display_name", None)
 
         if display_name:
-
             display_name = display_name.strip()
 
             if display_name:
-
                 user_name_cache[cache_key] = display_name
 
                 logger.info(
@@ -851,9 +857,7 @@ async def get_user_display_name(
 @app.get("/")
 async def root():
 
-    return {
-        "message": "Hello from Chakkie Bot!"
-    }
+    return {"message": "Hello from Chakkie Bot!"}
 
 
 # =====================================
@@ -864,29 +868,15 @@ async def root():
 async def handle_callback(request: Request):
 
     body = await request.body()
-
     body_text = body.decode("utf-8")
 
-    signature = request.headers.get(
-        "X-Line-Signature",
-        ""
-    )
+    signature = request.headers.get("X-Line-Signature", "")
 
     try:
-
-        events = parser.parse(
-            body_text,
-            signature
-        )
-
+        events = parser.parse(body_text, signature)
     except InvalidSignatureError:
-
         logger.error("Invalid LINE signature")
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid signature"
-        )
+        raise HTTPException(status_code=400, detail="Invalid signature")
 
     for event in events:
 
@@ -931,18 +921,16 @@ async def handle_callback(request: Request):
         # ---------------------------------
 
         if chat_id not in conversation_histories:
-
-            conversation_histories[chat_id] = deque(
-                maxlen=MAX_HISTORY
-            )
+            conversation_histories[chat_id] = deque(maxlen=MAX_HISTORY)
 
         history = conversation_histories[chat_id]
 
         # ---------------------------------
-        # 発言者の識別・名前取得
+        # 発言者の識別・名前取得（カスタム呼び名優先）
         # ---------------------------------
 
         speaker_id = str(user_id or "unknown")[-6:]
+        user_key = (chat_id, user_id)
 
         display_name = await get_user_display_name(
             chat_id,
@@ -951,8 +939,10 @@ async def handle_callback(request: Request):
             user_id
         )
 
-        if display_name:
-            speaker_label = f"参加者({display_name} / ID:{speaker_id})"
+        effective_name = custom_nicknames.get(user_key) or display_name
+
+        if effective_name:
+            speaker_label = f"参加者({effective_name} / ID:{speaker_id})"
         else:
             speaker_label = f"参加者(ID:{speaker_id})"
 
@@ -985,14 +975,29 @@ async def handle_callback(request: Request):
             logger.info("Possible Chakkie call detected")
 
         # ---------------------------------
-        # Gemini応答・宛先判定
+        # Gemini応答・宛先判定・記憶更新
         # ---------------------------------
 
         try:
 
             conversation = list(history)
 
-            result = await call_gemini_with_retry(conversation)
+            result = await call_gemini_with_retry(conversation, chat_id, user_id)
+
+            # 呼び名変更が指定されていたら保存
+            new_nickname = result.get("set_nickname", "")
+            if new_nickname and user_id:
+                custom_nicknames[user_key] = new_nickname
+                logger.info("Nickname updated: user_id=%s -> %s", speaker_id, new_nickname)
+
+            # 記憶メモが抽出されていたら保存
+            new_memory = result.get("add_memory", "")
+            if new_memory and user_id:
+                if user_key not in user_memories:
+                    user_memories[user_key] = deque(maxlen=MAX_MEMORIES_PER_USER)
+                if new_memory not in user_memories[user_key]:
+                    user_memories[user_key].append(new_memory)
+                    logger.info("Memory saved: user_id=%s -> %s", speaker_id, new_memory)
 
             if not result["should_reply"] and not explicit_call:
                 logger.info("Gemini judged message was not addressed to Chakkie")
