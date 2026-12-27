@@ -555,12 +555,24 @@ def _db_list_room_ids_sync() -> list[str]:
         return []
 
 
-def _db_upsert_room_memory_sync(mem: dict) -> None:
-    if supabase_client is None or not mem.get("room_id"):
-        return
+def _db_upsert_room_memory_sync(mem: dict) -> bool:
+    room_id = (mem or {}).get("room_id")
+    if not room_id:
+        logger.error("Supabase upsert aborted: room_id is empty")
+        return False
+
+    if supabase_client is None:
+        logger.error(
+            "Supabase upsert aborted: supabase_client is None (room_id=%s, URL=%s, KEY=%s)",
+            str(room_id)[:12],
+            bool(os.getenv("SUPABASE_URL")),
+            bool(os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_ANON_KEY")),
+        )
+        return False
+
     try:
         payload = {
-            "room_id": mem["room_id"],
+            "room_id": str(room_id),
             "bot_aliases": mem.get("bot_aliases") or list(DEFAULT_ALIASES),
             "bot_profile": mem.get("bot_profile") or "",
             "master_rules": mem.get("master_rules") or [],
@@ -575,9 +587,21 @@ def _db_upsert_room_memory_sync(mem: dict) -> None:
             "turns_since_update": int(mem.get("turns_since_update") or 0),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        supabase_client.table("room_memories").upsert(payload, on_conflict="room_id").execute()
+        res = (
+            supabase_client.table("room_memories")
+            .upsert(payload, on_conflict="room_id")
+            .execute()
+        )
+        rows = getattr(res, "data", None) or []
+        logger.info(
+            "Supabase upsert finished: room_id=%s returned_rows=%d",
+            str(room_id)[:12],
+            len(rows),
+        )
+        return len(rows) > 0
     except Exception:
-        logger.warning("Supabase room_memories upsert failed: room_id=%s", str(mem.get("room_id"))[:12], exc_info=True)
+        logger.exception("Supabase room_memories upsert failed: room_id=%s", str(room_id)[:12])
+        return False
 
 
 async def get_room_memory(room_id: str) -> dict:
