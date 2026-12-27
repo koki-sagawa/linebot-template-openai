@@ -427,14 +427,80 @@ DEFAULT_ALIASES = [
     "リボロク", "りぼろく", "Ribbon & Lock",
 ]
 
+BLOCKED_BOT_ALIASES = {
+    "AI", "ai", "ボット", "bot", "アイドル", "先生", "マスター", "お前", "あんた", "君", "あなた",
+}
+
 
 def is_explicit_call(user_text: str, room_memory: dict | None = None) -> bool:
     aliases = list(DEFAULT_ALIASES)
     if room_memory and isinstance(room_memory.get("bot_aliases"), list):
         for a in room_memory["bot_aliases"]:
-            if isinstance(a, str) and a.strip():
-                aliases.append(a.strip())
+            if isinstance(a, str):
+                s = a.strip()
+                if len(s) >= 2 and s not in BLOCKED_BOT_ALIASES:
+                    aliases.append(s)
     return any(re.search(re.escape(alias), user_text, re.IGNORECASE) for alias in aliases)
+
+
+# =====================================
+# 即時記憶リクエスト抽出（「呼び名変更」「覚えておいて」）
+# =====================================
+
+BOT_NICKNAME_PATTERNS = [
+    r"(?:チャッキー|ちゃっきー|ちゃーちゃん|リボロク|お前|あんた|君|あなた)?(?:のこと)?(?:は|を)?\s*([^\s、。！？!?,「」『』]{2,15}?)(?:って呼んで|って読んで|と呼んで|って呼ぶ|にして)",
+    r"(?:あだ名|呼び名|呼び方)(?:は|を)?\s*([^\s、。！？!?,「」『』]{2,15}?)(?:に|で)?(?:しよう|変え|する|決定)",
+]
+
+USER_NICKNAME_PATTERNS = [
+    r"(?:俺|私|僕|あたし|うち|ワイ|自分)(?:は|のこと)?\s*([^\s、。！？!?,「」『』]{1,15}?)(?:って呼んで|って読んで|と呼んで)",
+    r"(?:俺|私|僕|あたし|うち|ワイ|自分)の(?:呼び名|あだ名|名前)は\s*([^\s、。！？!?,「」『』]{1,15}?)",
+]
+
+REMEMBER_TRIGGER_PATTERNS = [
+    r"覚えて(?:おいて|て|ね|ほしい)",
+    r"メモ(?:して|っといて|残して)",
+    r"忘れないで",
+    r"記憶(?:して|しといて)",
+]
+
+
+def _clean_alias_candidate(raw: str) -> str:
+    cleaned = raw.strip("  \"'「」『』")
+    cleaned = re.sub(r"(?:さん|ちゃん|くん|君|様|氏)$", "", cleaned).strip()
+    return cleaned
+
+
+def extract_bot_alias_request(text: str) -> str | None:
+    for pat in BOT_NICKNAME_PATTERNS:
+        m = re.search(pat, text)
+        if not m:
+            continue
+        cand = _clean_alias_candidate(m.group(1))
+        if len(cand) >= 2 and cand not in BLOCKED_BOT_ALIASES:
+            return cand
+    return None
+
+
+def extract_user_nickname_request(text: str) -> str | None:
+    for pat in USER_NICKNAME_PATTERNS:
+        m = re.search(pat, text)
+        if not m:
+            continue
+        cand = m.group(1).strip("  \"'「」『』")
+        if cand and cand not in {"チャッキー", "ちゃっきー", "ちゃーちゃん", "佐川", "千秋"}:
+            return cand
+    return None
+
+
+def extract_explicit_memory_note(text: str, speaker_label: str) -> str | None:
+    if not any(re.search(pat, text) for pat in REMEMBER_TRIGGER_PATTERNS):
+        return None
+    note = re.sub(r"(?:チャッキー|ちゃっきー|ちゃーちゃん|リボロク)[、,\s]*", "", text).strip()
+    note = re.sub(r"\s+", " ", note)[:120]
+    if not note:
+        return None
+    return f"[要記憶/{speaker_label}] {note}"
 
 
 # =====================================
@@ -537,6 +603,90 @@ async def get_room_memory(room_id: str) -> dict:
         })
     room_memories_cache[room_id] = mem
     return mem
+
+
+def _dedupe_topic_summaries(summaries: list[dict], new_texts: list[str]) -> list[dict]:
+    now_iso = datetime.now(JST).isoformat()
+    result = []
+    seen = set()
+
+    for item in summaries:
+        if isinstance(item, dict) and item.get("summary"):
+            s = item["summary"].strip()
+            key = re.sub(r"[\s、。・！!？?]+", "", s)
+            if key not in seen:
+                seen.add(key)
+                result.append({"summary": s, "at": item.get("at") or now_iso})
+
+    for txt in new_texts:
+        if isinstance(txt, str) and txt.strip():
+            s = txt.strip()
+            key = re.sub(r"[\s、。・！!？?]+", "", s)
+            if key not in seen:
+                seen.add(key)
+                result.append({"summary": s, "at": now_iso})
+
+    return result[-MAX_TOPIC_SUMMARIES:]
+
+
+async def apply_immediate_memory_requests(
+    room_id: str,
+    user_id: str | None,
+    display_name: str | None,
+    speaker_label: str,
+    user_text: str,
+) -> dict[str, str | None]:
+    """通常会話での「呼び名変更」「覚えておいて」を5回バッチを待たずに即時登録"""
+    mem = await get_room_memory(room_id)
+    changed = False
+    applied: dict[str, str | None] = {
+        "bot_alias": None,
+        "user_nickname": None,
+        "memory_note": None,
+    }
+
+    bot_alias = extract_bot_alias_request(user_text)
+    if bot_alias:
+        aliases = list(mem.get("bot_aliases") or DEFAULT_ALIASES)
+        if bot_alias not in aliases:
+            aliases.append(bot_alias)
+            mem["bot_aliases"] = aliases
+            applied["bot_alias"] = bot_alias
+            changed = True
+
+    user_nick = extract_user_nickname_request(user_text)
+    if user_nick and user_id:
+        users = mem.setdefault("users", {})
+        udata = users.setdefault(user_id, {})
+        if display_name and not udata.get("display_name"):
+            udata["display_name"] = display_name
+        if udata.get("call_name") != user_nick:
+            udata["call_name"] = user_nick
+            applied["user_nickname"] = user_nick
+            changed = True
+
+    mem_note = extract_explicit_memory_note(user_text, speaker_label)
+    if mem_note:
+        mem["topic_summaries"] = _dedupe_topic_summaries(
+            mem.get("topic_summaries") or [],
+            [mem_note],
+        )
+        applied["memory_note"] = mem_note
+        changed = True
+
+    if changed:
+        mem["last_user_message_at"] = datetime.now(timezone.utc).isoformat()
+        room_memories_cache[room_id] = mem
+        await asyncio.to_thread(_db_upsert_room_memory_sync, mem)
+        logger.info(
+            "Immediate memory applied: room_id=%s bot_alias=%s user_nick=%s note=%s",
+            str(room_id)[:12],
+            applied["bot_alias"],
+            applied["user_nickname"],
+            bool(applied["memory_note"]),
+        )
+
+    return applied
 
 
 # =====================================
@@ -708,30 +858,6 @@ def _extract_room_memory_update_sync(room_memory: dict, recent_dialogue: list[st
     return json.loads(res.text or "{}")
 
 
-def _dedupe_topic_summaries(summaries: list[dict], new_texts: list[str]) -> list[dict]:
-    now_iso = datetime.now(JST).isoformat()
-    result = []
-    seen = set()
-
-    for item in summaries:
-        if isinstance(item, dict) and item.get("summary"):
-            s = item["summary"].strip()
-            key = re.sub(r"[\s、。・！!？?]+", "", s)
-            if key not in seen:
-                seen.add(key)
-                result.append({"summary": s, "at": item.get("at") or now_iso})
-
-    for txt in new_texts:
-        if isinstance(txt, str) and txt.strip():
-            s = txt.strip()
-            key = re.sub(r"[\s、。・！!？?]+", "", s)
-            if key not in seen:
-                seen.add(key)
-                result.append({"summary": s, "at": now_iso})
-
-    return result[-MAX_TOPIC_SUMMARIES:]
-
-
 async def record_turn_and_maybe_update_db(
     room_id: str,
     user_id: str | None,
@@ -763,11 +889,13 @@ async def record_turn_and_maybe_update_db(
             recent_dialogue.append(f"チャッキー: {reply_text}")
             patch = await asyncio.to_thread(_extract_room_memory_update_sync, mem, recent_dialogue)
 
-            aliases = set(mem.get("bot_aliases") or DEFAULT_ALIASES)
+            aliases = list(mem.get("bot_aliases") or DEFAULT_ALIASES)
             for a in patch.get("bot_aliases_add") or []:
-                if isinstance(a, str) and a.strip():
-                    aliases.add(a.strip())
-            mem["bot_aliases"] = list(aliases)
+                if isinstance(a, str):
+                    s = a.strip()
+                    if len(s) >= 2 and s not in BLOCKED_BOT_ALIASES and s not in aliases:
+                        aliases.append(s)
+            mem["bot_aliases"] = aliases
 
             if isinstance(patch.get("bot_profile"), str) and patch["bot_profile"].strip():
                 mem["bot_profile"] = patch["bot_profile"].strip()[:500]
@@ -997,6 +1125,7 @@ def is_reply_candidate(user_text, history, room_memory=None):
         r"いいと思う", r"かな？", r"誰か", r"何か", r"おすすめ", r"相談",
         r"聞きたい", r"意見", r"さっきの", r"この前の", r"ところで", r"ちなみに",
         r"どういうこと", r"どういう意味", r"これって", r"それって", r"呼んで", r"名前",
+        r"覚えて", r"メモ", r"忘れないで",
     ]
     if any(re.search(p, user_text) for p in candidate_patterns):
         return True
@@ -1242,6 +1371,19 @@ async def handle_callback(request: Request):
                     use_quote=True,
                 )
             continue
+
+        # ---------------------------------
+        # 通常会話での「呼び名変更」「覚えておいて」即時登録
+        # ---------------------------------
+        immediate_applied = await apply_immediate_memory_requests(
+            room_id=chat_id,
+            user_id=user_id,
+            display_name=display_name,
+            speaker_label=speaker_label,
+            user_text=user_text,
+        )
+        if any(immediate_applied.values()):
+            room_memory = await get_room_memory(chat_id)
 
         # ---------------------------------
         # スリープ中（「もう寝る」「おやすみ」直後）の判定と連投解除
