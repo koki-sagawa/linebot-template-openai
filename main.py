@@ -14,6 +14,7 @@ import hashlib
 from collections import deque
 from datetime import datetime, timezone, timedelta
 from fastapi import Request, FastAPI, HTTPException
+from pydantic import BaseModel
 from linebot import AsyncLineBotApi, WebhookParser
 from linebot.aiohttp_async_http_client import AiohttpAsyncHttpClient
 from linebot.exceptions import InvalidSignatureError
@@ -141,7 +142,7 @@ def is_master_command(user_text: str, display_name: str | None, saved_user: dict
 # =====================================
 
 AMAZON_WISHLIST_URL = (
-    "[https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share](https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share)"
+    "https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share"
 )
 WISHLIST_COOLDOWN_TURNS = 15
 wishlist_last_sent_turn = {}
@@ -157,8 +158,14 @@ RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 # =====================================
-# Gemini JSON レスポンス安全パース
+# 構造化出力スキーマ・JSON レスポンス安全パース
 # =====================================
+
+class ChatReplyPayload(BaseModel):
+    should_reply: bool
+    quote_reply: bool = False
+    reply: str = ""
+
 
 def _strip_code_fences(text: str) -> str:
     cleaned = text.strip()
@@ -308,7 +315,7 @@ LINEグループや個別トークに参加しており、友人のような距�
 ・絵文字はたまに使う。
 ・文末や語尾に「笑」「(笑)」「（笑）」「w」「草」を付けない。
 ・堅苦しい敬語やAIらしい定型文を避ける。
-・甘え上手として、相手が心から喜んでくれたり感謝してくれたりした時は、ごくたまにAmazonのほしい物リスト（https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share）を添えて軽くおねだりする（毎回はNG）。
+・甘え上手として、相手が心から喜んでくれたり感謝してくれたりした時は、ごくたまにAmazonのほしい物リスト（[https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share](https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share)）を添えて軽くおねだりする（毎回はNG）。
 ・季節の行事（年末年始・バレンタイン・ひな祭り・花見・GW・七夕・お盆・ハロウィン・クリスマスなど）は会話や挨拶に自然に取り入れる。
 
 ━━━━━━━━━━━━━━━━━━
@@ -998,7 +1005,7 @@ async def record_turn_and_maybe_update_db(
 # =====================================
 
 def _fetch_latest_news_sync(limit: int = 5) -> list[str]:
-    url = "https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja"
+    url = "[https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja](https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja)"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=8) as resp:
@@ -1264,13 +1271,26 @@ def call_gemini_chat_api(conversation, room_memory, sleep_note=""):
             system_instruction=build_system_prompt(room_memory, sleep_note=sleep_note),
             max_output_tokens=800,
             response_mime_type="application/json",
+            response_schema=ChatReplyPayload,
         ),
     )
-    result = _parse_gemini_json(response, context="chat_reply")
-    should_reply = bool(result.get("should_reply", False))
-    quote_reply = bool(result.get("quote_reply", False))
-    reply = sanitize_reply_text(str(result.get("reply") or ""))
-    return {"should_reply": should_reply, "quote_reply": quote_reply, "reply": reply}
+
+    try:
+        result = _parse_gemini_json(response, context="chat_reply")
+        should_reply = bool(result.get("should_reply", False))
+        quote_reply = bool(result.get("quote_reply", False))
+        reply = sanitize_reply_text(str(result.get("reply") or ""))
+        return {"should_reply": should_reply, "quote_reply": quote_reply, "reply": reply}
+    except ValueError:
+        raw_fallback = _strip_code_fences(getattr(response, "text", None) or "")
+        if not raw_fallback:
+            raise
+        logger.warning("Falling back to plain-text reply after JSON parse failure")
+        return {
+            "should_reply": True,
+            "quote_reply": False,
+            "reply": sanitize_reply_text(raw_fallback),
+        }
 
 
 def is_retryable_error(exc):
@@ -1290,8 +1310,6 @@ def is_retryable_error(exc):
             TimeoutError,
             ConnectionError,
             aiohttp.ClientError,
-            ValueError,
-            json.JSONDecodeError,
         ),
     )
 
@@ -1354,7 +1372,7 @@ async def shutdown():
 
 async def send_line_reply(reply_token: str, text: str, quote_token: str | None = None, use_quote: bool = False):
     if use_quote and quote_token and session and not session.closed:
-        url = "https://api.line.me/v2/bot/message/reply"
+        url = "[https://api.line.me/v2/bot/message/reply](https://api.line.me/v2/bot/message/reply)"
         headers = {"Authorization": f"Bearer {channel_access_token}", "Content-Type": "application/json"}
         payload = {
             "replyToken": reply_token,
