@@ -141,7 +141,7 @@ def is_master_command(user_text: str, display_name: str | None, saved_user: dict
 # =====================================
 
 AMAZON_WISHLIST_URL = (
-    "https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share"
+    "[https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share](https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share)"
 )
 WISHLIST_COOLDOWN_TURNS = 15
 wishlist_last_sent_turn = {}
@@ -154,6 +154,52 @@ chat_turn_counter = {}
 
 RETRY_DELAYS = [2, 5, 10]
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
+# =====================================
+# Gemini JSON レスポンス安全パース
+# =====================================
+
+def _strip_code_fences(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    return cleaned
+
+
+def _parse_gemini_json(response, context: str = "gemini") -> dict:
+    raw_text = getattr(response, "text", None)
+    cleaned = _strip_code_fences(raw_text or "")
+
+    if not cleaned:
+        candidates = getattr(response, "candidates", None) or []
+        cand = candidates[0] if candidates else None
+        finish_reason = getattr(cand, "finish_reason", None)
+        safety_ratings = getattr(cand, "safety_ratings", None)
+        logger.warning(
+            "Empty Gemini JSON response (%s): finish_reason=%s safety_ratings=%s",
+            context,
+            finish_reason,
+            safety_ratings,
+        )
+        raise ValueError(f"Empty Gemini JSON response ({context}, finish_reason={finish_reason})")
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        logger.error("Invalid Gemini JSON (%s): preview=%r", context, cleaned[:400])
+        raise ValueError(f"Invalid Gemini JSON ({context})") from exc
+
+    if not isinstance(parsed, dict):
+        logger.error("Unexpected Gemini JSON type (%s): %s", context, type(parsed).__name__)
+        raise ValueError(f"Expected JSON object ({context}), got {type(parsed).__name__}")
+
+    return parsed
 
 
 # =====================================
@@ -773,7 +819,7 @@ def _execute_master_command_sync(room_memory: dict, command_text: str) -> dict:
             response_mime_type="application/json",
         ),
     )
-    return json.loads(res.text or "{}")
+    return _parse_gemini_json(res, context="master_command")
 
 
 def _apply_master_patch(mem: dict, patch: dict) -> None:
@@ -879,7 +925,7 @@ def _extract_room_memory_update_sync(room_memory: dict, recent_dialogue: list[st
             response_mime_type="application/json",
         ),
     )
-    return json.loads(res.text or "{}")
+    return _parse_gemini_json(res, context="memory_batch")
 
 
 async def record_turn_and_maybe_update_db(
@@ -1041,8 +1087,8 @@ def _generate_proactive_message_sync(
             response_mime_type="application/json",
         ),
     )
-    data = json.loads(res.text or "{}")
-    return sanitize_reply_text(data.get("reply") or "")
+    data = _parse_gemini_json(res, context="proactive_talk")
+    return sanitize_reply_text(str(data.get("reply") or ""))
 
 
 async def proactive_talk_worker() -> None:
@@ -1110,6 +1156,8 @@ async def proactive_talk_worker() -> None:
                 room_memories_cache[room_id] = mem
                 await asyncio.to_thread(_db_upsert_room_memory_sync, mem)
                 logger.info("Proactive message sent: room_id=%s slot=%s", str(room_id)[:12], current_slot)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.warning("Proactive talk failed for room_id=%s", str(room_id)[:12], exc_info=True)
 
@@ -1218,7 +1266,7 @@ def call_gemini_chat_api(conversation, room_memory, sleep_note=""):
             response_mime_type="application/json",
         ),
     )
-    result = json.loads(response.text or "{}")
+    result = _parse_gemini_json(response, context="chat_reply")
     should_reply = bool(result.get("should_reply", False))
     quote_reply = bool(result.get("quote_reply", False))
     reply = sanitize_reply_text(str(result.get("reply") or ""))
@@ -1226,6 +1274,8 @@ def call_gemini_chat_api(conversation, room_memory, sleep_note=""):
 
 
 def is_retryable_error(exc):
+    if isinstance(exc, asyncio.CancelledError):
+        return False
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
     try:
         code = int(code)
@@ -1233,16 +1283,35 @@ def is_retryable_error(exc):
         code = None
     if code in RETRYABLE_STATUS_CODES:
         return True
-    return isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, aiohttp.ClientError))
+    return isinstance(
+        exc,
+        (
+            asyncio.TimeoutError,
+            TimeoutError,
+            ConnectionError,
+            aiohttp.ClientError,
+            ValueError,
+            json.JSONDecodeError,
+        ),
+    )
 
 
 async def call_gemini_with_retry(conversation, room_memory, sleep_note=""):
     for attempt in range(len(RETRY_DELAYS) + 1):
         try:
             return await asyncio.to_thread(call_gemini_chat_api, conversation, room_memory, sleep_note)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             if not is_retryable_error(exc) or attempt >= len(RETRY_DELAYS):
                 raise
+            logger.warning(
+                "Gemini call failed (attempt %d/%d), retrying in %ss: %s",
+                attempt + 1,
+                len(RETRY_DELAYS) + 1,
+                RETRY_DELAYS[attempt],
+                exc,
+            )
             await asyncio.sleep(RETRY_DELAYS[attempt])
     raise RuntimeError("Gemini retry ended unexpectedly")
 
