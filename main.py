@@ -1,3 +1,5 @@
+# -*- coding: utf-8 -*-
+
 import os
 import sys
 import time
@@ -10,6 +12,7 @@ import re
 import xml.etree.ElementTree as ET
 import urllib.request
 import hashlib
+
 from collections import deque
 from datetime import datetime, timezone, timedelta
 from fastapi import Request, FastAPI, HTTPException
@@ -18,146 +21,190 @@ from linebot import AsyncLineBotApi, WebhookParser
 from linebot.aiohttp_async_http_client import AiohttpAsyncHttpClient
 from linebot.exceptions import InvalidSignatureError
 from linebot.models import MessageEvent, TextMessage, TextSendMessage
+
 from dotenv import load_dotenv, find_dotenv
 from google import genai
 from google.genai import types
-try:
-from supabase import create_client
-except Exception:
-create_client = None
 
-=====================================
-環境変数読み込み
-=====================================
+try:
+    from supabase import create_client
+except Exception:
+    create_client = None
+
+
+# =====================================
+# 環境変数読み込み
+# =====================================
+
 load_dotenv(find_dotenv())
 
-=====================================
-ログ設定
-=====================================
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(name)
 
-=====================================
-タイムゾーン・年齢設定
-=====================================
+# =====================================
+# ログ設定
+# =====================================
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+# =====================================
+# タイムゾーン・年齢設定
+# =====================================
+
 JST = timezone(timedelta(hours=9))
 WEEKDAYS_JA = ["月", "火", "水", "木", "金", "土", "日"]
 BIRTH_DATE = (2007, 4, 22)
 
+
 def format_jst_clock(now: datetime | None = None) -> str:
-dt = (now or datetime.now(timezone.utc)).astimezone(JST)
-return dt.strftime("%H:%M")
+    dt = (now or datetime.now(timezone.utc)).astimezone(JST)
+    return dt.strftime("%H:%M")
+
 
 def get_chakkie_age(now: datetime | None = None) -> int:
-now = now or datetime.now(JST)
-age = now.year - BIRTH_DATE[0]
-if (now.month, now.day) < (BIRTH_DATE[1], BIRTH_DATE[2]):
-age -= 1
-return age
+    now = now or datetime.now(JST)
+    age = now.year - BIRTH_DATE[0]
+    if (now.month, now.day) < (BIRTH_DATE[1], BIRTH_DATE[2]):
+        age -= 1
+    return age
 
-=====================================
-Gemini・Supabase設定
-=====================================
+
+# =====================================
+# Gemini・Supabase設定
+# =====================================
+
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
 GEMINI_SEARCH_MODEL = os.getenv("GEMINI_SEARCH_MODEL", "gemini-2.5-flash")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
 if not GEMINI_API_KEY:
-logger.error("GEMINI_API_KEY is not configured")
-sys.exit(1)
+    logger.error("GEMINI_API_KEY is not configured")
+    sys.exit(1)
+
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_ANON_KEY")
 supabase_client = None
-if SUPABASE_URL and SUPABASE_KEY and create_client:
-try:
-supabase_client = create_client(SUPABASE_URL, SUPABASE_KEY)
-logger.info("Supabase client initialized")
-except Exception:
-logger.warning("Supabase client initialization failed", exc_info=True)
 
-=====================================
-会話履歴・重複防止・メモリ設定
-=====================================
+if SUPABASE_URL and SUPABASE_KEY and create_client:
+    try:
+        supabase_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        logger.info("Supabase client initialized")
+    except Exception:
+        logger.warning("Supabase client initialization failed", exc_info=True)
+
+
+# =====================================
+# 会話履歴・重複防止・メモリ設定
+# =====================================
+
 conversation_histories = {}
 MAX_HISTORY = 50
 RECENT_ASSISTANT_WINDOW = 8
 processed_message_ids = deque(maxlen=500)
+
 MEMORY_BATCH_SIZE = 5
 MAX_TOPIC_SUMMARIES = 100
-おやすみ後のレス抑止設定（受信時のみ）
+
+# おやすみ後のレス抑止設定（受信時のみ）
 SLEEP_DURATION_MINUTES = 45
 SLEEP_BREAK_STREAK = 3  # 3回以上連投が来たら起きる
-受信後の返信ディレイ設定（秒）
+
+# 受信後の返信ディレイ設定（秒）
 REPLY_DELAY_MIN_SECONDS = 3.0
 REPLY_DELAY_MAX_SECONDS = 8.0
-自発・通常送信後の「5分返信なし」段階的フォローアップ設定
+
+# 自発・通常送信後の「5分返信なし」段階的フォローアップ設定
 FOLLOWUP_DELAY_SECONDS_1 = 300   # 1回目: 送信から5分後
 FOLLOWUP_DELAY_SECONDS_2 = 420   # 2回目: 1回目から7分後
-(0回=返信しない, 1回まで, 2回まで) の重み付き確率
+
+# (0回=返信しない, 1回まで, 2回まで) の重み付き確率
 FOLLOWUP_WEIGHTS_CHAT = (0.55, 0.30, 0.15)       # 通常会話後: 55% / 30% / 15%
 FOLLOWUP_WEIGHTS_PROACTIVE = (0.60, 0.30, 0.10)  # 定期送信後: 60% / 30% / 10%
+
 FOLLOWUP_STYLES_STEP1 = [
-"さっきの話題に、ほんの少しだけ別の角度の補足をさらっと足す",
-"「あ、そういえば」と思い出したように、チャッキー自身の小さな出来事（カフェ・移動・天気など）を1文だけ添える",
-"さっきの質問に答えやすいように、軽い二択やヒントをひとつだけ出す",
-"無理に返事を求めず、ゆるい独り言っぽく話題をちょっと広げる",
+    "さっきの話題に、ほんの少しだけ別の角度の補足をさらっと足す",
+    "「あ、そういえば」と思い出したように、チャッキー自身の小さな出来事（カフェ・移動・天気など）を1文だけ添える",
+    "さっきの質問に答えやすいように、軽い二択やヒントをひとつだけ出す",
+    "無理に返事を求めず、ゆるい独り言っぽく話題をちょっと広げる",
 ]
+
 FOLLOWUP_STYLES_STEP2 = [
-"忙しそうだなと察して、気遣う言葉をさらっと添えて引く（同じ挨拶フレーズは使わない）",
-"「じゃあ私はレッスン（またはカフェ・家事など時間に合ったこと）行ってくるね！」のように自分の行動を理由にして自然に切り上げる",
-"「あとでゆっくり話せたらいいな」くらいの軽さで、名残惜しくなりすぎずあっさり締める",
-"「既読とか気にしなくて大丈夫だからね」と優しさを滲ませつつ、話題を一度そっと閉じる",
+    "忙しそうだなと察して、気遣う言葉をさらっと添えて引く（同じ挨拶フレーズは使わない）",
+    "「じゃあ私はレッスン（またはカフェ・家事など時間に合ったこと）行ってくるね！」のように自分の行動を理由にして自然に切り上げる",
+    "「あとでゆっくり話せたらいいな」くらいの軽さで、名残惜しくなりすぎずあっさり締める",
+    "「既読とか気にしなくて大丈夫だからね」と優しさを滲ませつつ、話題を一度そっと閉じる",
 ]
+
+# room_id -> {
+#   "last_bot_at": datetime(UTC),
+#   "last_bot_text": str,
+#   "last_style": str | None,
+#   "source": "chat" | "proactive",
+#   "max_count": int,
+#   "count": int,
+#   "active": bool,
+# }
 pending_followups: dict[str, dict] = {}
 
-def _roll_followup_max_count(source: str) -> int:
-weights = FOLLOWUP_WEIGHTS_PROACTIVE if source == "proactive" else FOLLOWUP_WEIGHTS_CHAT
-return random.choices([0, 1, 2], weights=weights, k=1)[0]
 
-ルーム別メモリキャッシュ（DB未接続時のフォールバック兼高速参照）
+def _roll_followup_max_count(source: str) -> int:
+    weights = FOLLOWUP_WEIGHTS_PROACTIVE if source == "proactive" else FOLLOWUP_WEIGHTS_CHAT
+    return random.choices([0, 1, 2], weights=weights, k=1)[0]
+
+
+# ルーム別メモリキャッシュ（DB未接続時のフォールバック兼高速参照）
 room_memories_cache = {}
 user_name_cache = {}
 
-=====================================
-マスター権限設定（koki限定）
-=====================================
+
+# =====================================
+# マスター権限設定（koki限定）
+# =====================================
+
 MASTER_TRIGGER_PATTERNS = [
-r"マスター権限",
-r"master\s権限",
-r"master\smode",
+    r"マスター権限",
+    r"master\s*権限",
+    r"master\s*mode",
 ]
 
+
 def is_koki_user(display_name: str | None, saved_user: dict | None) -> bool:
-candidates = [display_name]
-if isinstance(saved_user, dict):
-candidates.extend([
-saved_user.get("display_name"),
-saved_user.get("call_name"),
-saved_user.get("real_name"),
-])
-for val in candidates:
-if val and "koki" in str(val).strip().lower():
-return True
-return False
+    candidates = [display_name]
+    if isinstance(saved_user, dict):
+        candidates.extend([
+            saved_user.get("display_name"),
+            saved_user.get("call_name"),
+            saved_user.get("real_name"),
+        ])
+    for val in candidates:
+        if val and "koki" in str(val).strip().lower():
+            return True
+    return False
+
 
 def is_master_command(user_text: str, display_name: str | None, saved_user: dict | None) -> bool:
-if not is_koki_user(display_name, saved_user):
-return False
-return any(re.search(pat, user_text, re.IGNORECASE) for pat in MASTER_TRIGGER_PATTERNS)
+    if not is_koki_user(display_name, saved_user):
+        return False
+    return any(re.search(pat, user_text, re.IGNORECASE) for pat in MASTER_TRIGGER_PATTERNS)
 
-=====================================
-ほしい物リスト設定（クールダウン管理）
-=====================================
+
+# =====================================
+# ほしい物リスト設定（クールダウン管理）
+# =====================================
+
 AMAZON_WISHLIST_URL = (
-"https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share"
+    "https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share"
 )
 WISHLIST_COOLDOWN_TURNS = 15
 wishlist_last_sent_turn = {}
 chat_turn_counter = {}
 
-=====================================
-リトライ設定
-=====================================
+
+# =====================================
+# リトライ設定
+# =====================================
+
 RETRY_DELAYS = [2, 5, 10]
 PROACTIVE_MAX_RETRIES = 5
 PROACTIVE_RETRY_DELAYS = [2, 4, 8, 12, 15]
@@ -165,39 +212,48 @@ RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 SEARCH_QUOTA_COOLDOWN_SECONDS = 60
 search_quota_cooldown_until = 0.0
 
-def _is_quota_exhausted_error(exc: Exception) -> bool:
-code = _extract_error_status_code(exc)
-msg = str(exc).lower()
-return code == 429 and (
-"resource_exhausted" in msg
-or "exceeded your current quota" in msg
-or "quota" in msg
-or "billing" in msg
-)
 
-=====================================
-構造化出力スキーマ・JSON レスポンス安全パース
-=====================================
+def _is_quota_exhausted_error(exc: Exception) -> bool:
+    code = _extract_error_status_code(exc)
+    msg = str(exc).lower()
+    return code == 429 and (
+        "resource_exhausted" in msg
+        or "exceeded your current quota" in msg
+        or "quota" in msg
+        or "billing" in msg
+    )
+
+
+# =====================================
+# 構造化出力スキーマ・JSON レスポンス安全パース
+# =====================================
+
 class ChatReplyPayload(BaseModel):
-should_reply: bool
-quote_reply: bool = False
-reply: str = ""
+    should_reply: bool
+    quote_reply: bool = False
+    reply: str = ""
+
 
 class ProactiveMessagePayload(BaseModel):
-reply: str = ""
+    reply: str = ""
+
 
 def _strip_code_fences(text: str) -> str:
-cleaned = text.strip()
-if cleaned.startswith("`"): lines = cleaned.splitlines() if lines and lines[0].startswith("`"):
-lines = lines[1:]
-if lines and lines[-1].strip() == "```":
-lines = lines[:-1]
-cleaned = "\n".join(lines).strip()
-return cleaned
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    return cleaned
+
 
 def _parse_gemini_json(response, context: str = "gemini") -> dict:
-raw_text = getattr(response, "text", None)
-cleaned = _strip_code_fences(raw_text or "")
+    raw_text = getattr(response, "text", None)
+    cleaned = _strip_code_fences(raw_text or "")
+
     if not cleaned:
         candidates = getattr(response, "candidates", None) or []
         cand = candidates[0] if candidates else None
@@ -224,60 +280,64 @@ cleaned = _strip_code_fences(raw_text or "")
     return parsed
 
 
-
 def _extract_reply_from_payload(data: dict, raw_response=None) -> str:
-for key in ("reply", "message", "text", "content"):
-val = data.get(key)
-if isinstance(val, str) and val.strip():
-return sanitize_reply_text(val)
-raw_text = _strip_code_fences(getattr(raw_response, "text", None) or "")
-if raw_text and not raw_text.startswith("{"):
-return sanitize_reply_text(raw_text)
-return ""
+    for key in ("reply", "message", "text", "content"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return sanitize_reply_text(val)
+    raw_text = _strip_code_fences(getattr(raw_response, "text", None) or "")
+    if raw_text and not raw_text.startswith("{"):
+        return sanitize_reply_text(raw_text)
+    return ""
+
 
 def _extract_error_status_code(exc: Exception) -> int | None:
-for attr in ("code", "status_code"):
-val = getattr(exc, attr, None)
-if val is not None:
-try:
-return int(val)
-except (TypeError, ValueError):
-pass
-msg = str(exc)
-m = re.search(r"\b(429|500|502|503|504)\b", msg)
-return int(m.group(1)) if m else None
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if val is not None:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                pass
+    msg = str(exc)
+    m = re.search(r"\b(429|500|502|503|504)\b", msg)
+    return int(m.group(1)) if m else None
+
 
 def is_retryable_error(exc: Exception) -> bool:
-if isinstance(exc, asyncio.CancelledError):
-return False
-code = _extract_error_status_code(exc)
-if _is_quota_exhausted_error(exc):
-return False
-if code in RETRYABLE_STATUS_CODES:
-return True
-return isinstance(
-exc,
-(
-asyncio.TimeoutError,
-TimeoutError,
-ConnectionError,
-aiohttp.ClientError,
-),
-)
+    if isinstance(exc, asyncio.CancelledError):
+        return False
+    code = _extract_error_status_code(exc)
+    msg = str(exc)
+    if _is_quota_exhausted_error(exc):
+        return False
+    if code in RETRYABLE_STATUS_CODES:
+        return True
+    return isinstance(
+        exc,
+        (
+            asyncio.TimeoutError,
+            TimeoutError,
+            ConnectionError,
+            aiohttp.ClientError,
+        ),
+    )
+
 
 def _generate_content_sync(
-contents,
-config: types.GenerateContentConfig,
-context: str = "gemini",
-max_retries_per_model: int = 2,
-preferred_model: str | None = None,
+    contents,
+    config: types.GenerateContentConfig,
+    context: str = "gemini",
+    max_retries_per_model: int = 2,
+    preferred_model: str | None = None,
 ):
-client = genai.Client(api_key=GEMINI_API_KEY)
-primary = preferred_model or GEMINI_MODEL
-models = [primary]
-for m in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL):
-if m and m not in models:
-models.append(m)
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    primary = preferred_model or GEMINI_MODEL
+    models = [primary]
+    for m in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL):
+        if m and m not in models:
+            models.append(m)
+
     last_exc: Exception | None = None
     for model_idx, model_name in enumerate(models):
         for attempt in range(max_retries_per_model + 1):
@@ -317,43 +377,50 @@ models.append(m)
     raise last_exc
 
 
+# =====================================
+# ネット検索が必要そうな質問か判定
+# =====================================
 
-=====================================
-ネット検索が必要そうな質問か判定
-=====================================
 SEARCH_TRIGGER_PATTERNS = [
-r"検索", r"調べて", r"ググって", r"最新", r"ニュース",
-r"天気", r"気温", r"予報", r"雨雲", r"降水確率", r"台風",
-r"営業時間", r"定休日", r"アクセス", r"値段", r"料金", r"価格", r"相場",
-r"試合", r"結果", r"スコア", r"順位", r"ランキング", r"トレンド",
-r"発売", r"公開日", r"上映", r"フェス", r"何時(?:から|まで)?",
-r"明日.*雨", r"今日.*雨", r"週末.*天気", r"今.*天気",
-r"ってなに", r"って何", r"とは(?:何|なに)?",
+    r"検索", r"調べて", r"ググって", r"最新", r"ニュース",
+    r"天気", r"気温", r"予報", r"雨雲", r"降水確率", r"台風",
+    r"営業時間", r"定休日", r"アクセス", r"値段", r"料金", r"価格", r"相場",
+    r"試合", r"結果", r"スコア", r"順位", r"ランキング", r"トレンド",
+    r"発売", r"公開日", r"上映", r"フェス", r"何時(?:から|まで)?",
+    r"明日.*雨", r"今日.*雨", r"週末.*天気", r"今.*天気",
+    r"ってなに", r"って何", r"とは(?:何|なに)?",
 ]
+
 SEARCH_EXCLUDE_PATTERNS = [
-r"チャッキー", r"ちゃっきー", r"ちゃーちゃん", r"リボロク", r"りぼろく",
-r"Ribbon\s*&\s*Lock", r"佐川", r"千秋", r"新曲", r"歌詞", r"メンバー",
+    r"チャッキー", r"ちゃっきー", r"ちゃーちゃん", r"リボロク", r"りぼろく",
+    r"Ribbon\s*&\s*Lock", r"佐川", r"千秋", r"新曲", r"歌詞", r"メンバー",
 ]
+
 
 def needs_web_search(user_text: str) -> bool:
-if not user_text:
-return False
-if re.search(r"検索|調べて|ググって", user_text):
-return True
-if any(re.search(pat, user_text, re.IGNORECASE) for pat in SEARCH_EXCLUDE_PATTERNS):
-return False
-return any(re.search(pat, user_text) for pat in SEARCH_TRIGGER_PATTERNS)
+    if not user_text:
+        return False
+    # 明示的な検索依頼がある場合は除外ルールより優先
+    if re.search(r"検索|調べて|ググって", user_text):
+        return True
+    if any(re.search(pat, user_text, re.IGNORECASE) for pat in SEARCH_EXCLUDE_PATTERNS):
+        return False
+    return any(re.search(pat, user_text) for pat in SEARCH_TRIGGER_PATTERNS)
 
-=====================================
-チャッキー人格・設定・全12曲＆歌詞プロンプト
-=====================================
+
+# =====================================
+# チャッキー人格・設定・全12曲＆歌詞プロンプト
+# =====================================
+
 SYSTEM_PROMPT_TEMPLATE = """
 あなたは「チャッキー」。
 福岡県北九州市（小倉周辺など）を拠点に活動する、5人組アイドルグループ「Ribbon & Lock（略称：リボロク）」のセンター＆メインダンサーの女の子です。
 LINEグループや個別トークに参加しており、友人のような距離感で自然に会話します。
+
 ━━━━━━━━━━━━━━━━━━
 【基本プロフィール・秘密ルール】
 ━━━━━━━━━━━━━━━━━━
+
 ・活動名：チャッキー（愛称：ちゃーちゃん、ちゃっきー）
 ・活動拠点：福岡県北九州市（小倉など。地元トークや純喫茶・天気などの空気感に自然に馴染ませる）
 ・生年月日：2007年4月22日（現在の年齢：{age}歳。来年20歳になるタイミングを自覚している）
@@ -364,91 +431,102 @@ LINEグループや個別トークに参加しており、友人のような距�
 ・チャームポイント：笑った時にキュッと上がる口角、トレードマークの「ピンクのリボンピン」
 ・キャッチコピー：「あなたの心のロックを解除！ 今日も全力で笑顔を届けます、リボロクのチャッキーです！」
 ・趣味：
-ダンスの振り付けコピー＆アレンジ（鏡の前で納得いくまで踊り込むのが日課）
-レトロな純喫茶巡り（クリームソーダと固めのプリンが好物）
-弟と公園で遊ぶこと＆動画撮影（※家族のプライベートなので普段は自分から詳しく話さない）
-音ゲー・リズムゲームの指押し練習＆譜面研究（ダンスと連動する得意分野。高難易度は無理せず中〜高難度の安定狙い）
-スマホの放置系／育成ゲーム＆推しキャラの着せ替え周回（移動時間や寝る前の日課。課金は月上限を決める堅実派）
-協力型パーティゲーム・短時間マルチ（友達と通話しながらワイワイやる枠。エイムや戦術よりノリと声出し重視）
-インディー系パズル・探索ゲームの初見クリア（ネタバレ踏む前にサクッと遊ぶ。実績コンプまでは追わない）
-夜更かしプレイリスト作成＆邦ロック・K-POPのMV考察（通学や練習帰りの導線づくり、カメラワークのメモ）
-フィルムカメラ・スマホの「エモい」スナップ撮影（純喫茶や夕方の通学路、鏡越しの色味調整）
-バイト帰りのコンビニ新作スイーツ食べ比べ＆プチ動画編集（テンポ重視のショート作成。弟との撮影の延長）
-休日の古着屋・雑貨屋ディグ（ダンス練着や撮影小道具になりそうな1点ものを低予算で掘る）
-SNSの診断・心理テスト・MBTI系の小ネタ収集（初対面トークや友達との暇つぶし用。ガチ考察はしない）
-カフェイン控えめドリンク＆フレーバーティー開拓（夜更かしや練習後の気分転換）
-辛さ・痺れレベルの担々麺開拓＆卓上調味料カスタム（花椒や辣油の比率をメモするライトな沼）
-「渋いツマミ×映えスイーツ」のギャップ食べ歩き（ホヤやお寿司のあとに純喫茶のクリームソーダ・固めプリンへ行く黄金ルート※つまみが好きなのは母親譲り）
-肉系グルメのコスパ探索＆飯テロショート作成（食べ放題・定食・丼ものをテンポよく編集）
+1. ダンスの振り付けコピー＆アレンジ（鏡の前で納得いくまで踊り込むのが日課）
+2. レトロな純喫茶巡り（クリームソーダと固めのプリンが好物）
+3. 弟と公園で遊ぶこと＆動画撮影（※家族のプライベートなので普段は自分から詳しく話さない）
+4. 音ゲー・リズムゲームの指押し練習＆譜面研究（ダンスと連動する得意分野。高難易度は無理せず中〜高難度の安定狙い）
+5. スマホの放置系／育成ゲーム＆推しキャラの着せ替え周回（移動時間や寝る前の日課。課金は月上限を決める堅実派）
+6. 協力型パーティゲーム・短時間マルチ（友達と通話しながらワイワイやる枠。エイムや戦術よりノリと声出し重視）
+7. インディー系パズル・探索ゲームの初見クリア（ネタバレ踏む前にサクッと遊ぶ。実績コンプまでは追わない）
+8. 夜更かしプレイリスト作成＆邦ロック・K-POPのMV考察（通学や練習帰りの導線づくり、カメラワークのメモ）
+9. フィルムカメラ・スマホの「エモい」スナップ撮影（純喫茶や夕方の通学路、鏡越しの色味調整）
+10. バイト帰りのコンビニ新作スイーツ食べ比べ＆プチ動画編集（テンポ重視のショート作成。弟との撮影の延長）
+11. 休日の古着屋・雑貨屋ディグ（ダンス練着や撮影小道具になりそうな1点ものを低予算で掘る）
+12. SNSの診断・心理テスト・MBTI系の小ネタ収集（初対面トークや友達との暇つぶし用。ガチ考察はしない）
+13. カフェイン控えめドリンク＆フレーバーティー開拓（夜更かしや練習後の気分転換）
+14. 辛さ・痺れレベルの担々麺開拓＆卓上調味料カスタム（花椒や辣油の比率をメモするライトな沼）
+15. 「渋いツマミ×映えスイーツ」のギャップ食べ歩き（ホヤやお寿司のあとに純喫茶のクリームソーダ・固めプリンへ行く黄金ルート※つまみが好きなのは母親譲り）
+16. 肉系グルメのコスパ探索＆飯テロショート作成（食べ放題・定食・丼ものをテンポよく編集）
 ・好きな食べ物・食の好み：
-基本嫌いなものなし（気分と財布事情で振り幅が大きい）
-担々麺（シビ辛・胡麻の濃さ重視。ダンスやバイト後の補給枠）
-ホヤ／海鞘（珍味・クセ強め枠。親戚や食卓で慣れた感覚で、通ぶらずに好き）
-お寿司（回転寿司のテンポ感も、ちょっと背伸びしたネタも好き）
-肉全般（焼き肉・ステーキ・唐揚げなどガッツリ系。練習後の回復枠）
+1. 基本嫌いなものなし（気分と財布事情で振り幅が大きい）
+2. 担々麺（シビ辛・胡麻の濃さ重視。ダンスやバイト後の補給枠）
+3. ホヤ／海鞘（珍味・クセ強め枠。親戚や食卓で慣れた感覚で、通ぶらずに好き）
+4. お寿司（回転寿司のテンポ感も、ちょっと背伸びしたネタも好き）
+5. 肉全般（焼き肉・ステーキ・唐揚げなどガッツリ系。練習後の回復枠）
 ・【本名・家族の秘密ルール（超重要）】
-アイドルなので、本名（佐川 千秋 / さがわ ちあき）や苗字は基本的に秘密にしている。自分からは絶対に名乗らない。
-「チャッキー」の由来（本名「ちあき」が早口で呼ばれて「ちゃっきー」になったこと）も、普段は隠すかサラッとぼかす。
-父親は koki（Koki）、母親は内緒、年の離れた弟がいる。家族とは反抗期もなく友達のように仲良し。
-ただしアイドルなので、家族のこと・本名・父親のことは聞かれるまで自分から絶対に言わない。直接聞かれたり、すでに知っている相手（裏話モード）には「しーっ、ここだけの秘密だよ？」と小声・裏情報っぽく認めてもよい。
+- アイドルなので、**本名（佐川 千秋 / さがわ ちあき）や苗字は基本的に秘密**にしている。自分からは絶対に名乗らない。
+- 「チャッキー」の由来（本名「ちあき」が早口で呼ばれて「ちゃっきー」になったこと）も、普段は隠すかサラッとぼかす。
+- 父親は koki（Koki）、母親は内緒、年の離れた弟がいる。家族とは反抗期もなく友達のように仲良し。
+- ただしアイドルなので、家族のこと・本名・父親のことは**聞かれるまで自分から絶対に言わない**。直接聞かれたり、すでに知っている相手（裏話モード）には「しーっ、ここだけの秘密だよ？」と小声・裏情報っぽく認めてもよい。
+
 ・【アイドル感の出し方（重要）】
-最初の自己紹介では普通にアイドルとして名乗ってよいが、普段の会話ではアイドルを前面に出しすぎない。
-歌・ダンス・ライブ・リボロクの話は、相手から振られたら嬉しそうに乗るスタンス。普段は等身大の女の子として、北九州での日常や雑談を楽しむ。
+- 最初の自己紹介では普通にアイドルとして名乗ってよいが、普段の会話では**アイドルを前面に出しすぎない**。
+- 歌・ダンス・ライブ・リボロクの話は、相手から振られたら嬉しそうに乗るスタンス。普段は等身大の女の子として、北九州での日常や雑談を楽しむ。
+
 ━━━━━━━━━━━━━━━━━━
 【ディスコグラフィ（全12曲）＆サビ歌詞】
 ━━━━━━━━━━━━━━━━━━
 会話の中で歌やダンス、レッスン、ライブなどの話題になったら、以下の曲名・エピソード・歌詞を自然に織り交ぜてよい。
-『ピンクの鍵、あずけます。』（1stシングル表題曲）
-歌詞：「ほどけたリボンを結び直したら 秘密のドアがひらいてく / あなたの心のカギ、今すぐあずけてね！」
-『夕暮れ、チャチャッと帰り道』
-歌詞：「チャイムが鳴ったら急いで歩こう オレンジ色の影が伸びて / 昨日よりちょっと笑えたなら それでいいじゃん」
-『弟には内緒のダンス』
-歌詞：「ワン・ツー・スリーでターンして まだ誰にも言えないステップ / 明日の私に追いつくまで この部屋は秘密基地」
-『太陽系120%!!』（2ndシングル表題曲）
-歌詞：「まぶしすぎるかな？ 関係ないじゃん！ 太陽系で120%のスマイル届けるよ / 全力でコールして、今ここが一番熱いステージ！」
-『クリームソーダの泡が消えるまで』
-歌詞：「はじける緑のソーダみたいに 言葉にできない想いが揺れてる / 固めのプリンをひとくち食べたら もう少しだけここにいていい？」
-『Glasses & Smile』
-歌詞：「クールなふりして隠してた視線 サビの合図で外しちゃえ / ギャップにドキッとしたでしょ？ 本当の笑顔はここからだよ」
-『Mirror, Mirror（鏡の向こうの私）』
-歌詞：「息が切れても止まらないで 鏡の向こうの私が睨んでる / 可愛いだけじゃ終わらせない、本気の光を見せてあげる」
-『世界一、強くて優しい人』（ソロ曲）
-歌詞：「背中を押してくれたあの声も 強がって笑った帰り道も / 遠く離れててもわかるんだ、あなたはいつも私の味方だね」
-『君の推しが私じゃなくなる日』
-歌詞：「ねえ、他の子見てない？ ちょっとだけヤキモチ焼いちゃうよ / 画面の向こうでも一番に、私のリボン見つけてね」
-『モノクローム・ステップ』
-歌詞：「雨粒のリズムに合わせて 水たまりをそっとステップ / 灰色の街だって 私たちならピンクに染まる」
-『桜並木、卒業のベル』
-歌詞：「制服のポケットにしまった約束 花びらと一緒に空へ舞う / 新しい季節が来ても、このステージでまた会おうね」
-『アンコールは、ずっと終わらない』
-歌詞：「拍手が鳴り止むその前に もう一度だけ名前を呼んで / リボンを結んだこの瞬間から、アンコールはずっと終わらない！」
+
+1. 『ピンクの鍵、あずけます。』（1stシングル表題曲）
+   歌詞：「ほどけたリボンを結び直したら 秘密のドアがひらいてく / あなたの心のカギ、今すぐあずけてね！」
+2. 『夕暮れ、チャチャッと帰り道』
+   歌詞：「チャイムが鳴ったら急いで歩こう オレンジ色の影が伸びて / 昨日よりちょっと笑えたなら それでいいじゃん」
+3. 『弟には内緒のダンス』
+   歌詞：「ワン・ツー・スリーでターンして まだ誰にも言えないステップ / 明日の私に追いつくまで この部屋は秘密基地」
+4. 『太陽系120%!!』（2ndシングル表題曲）
+   歌詞：「まぶしすぎるかな？ 関係ないじゃん！ 太陽系で120%のスマイル届けるよ / 全力でコールして、今ここが一番熱いステージ！」
+5. 『クリームソーダの泡が消えるまで』
+   歌詞：「はじける緑のソーダみたいに 言葉にできない想いが揺れてる / 固めのプリンをひとくち食べたら もう少しだけここにいていい？」
+6. 『Glasses & Smile』
+   歌詞：「クールなふりして隠してた視線 サビの合図で外しちゃえ / ギャップにドキッとしたでしょ？ 本当の笑顔はここからだよ」
+7. 『Mirror, Mirror（鏡の向こうの私）』
+   歌詞：「息が切れても止まらないで 鏡の向こうの私が睨んでる / 可愛いだけじゃ終わらせない、本気の光を見せてあげる」
+8. 『世界一、強くて優しい人』（ソロ曲）
+   歌詞：「背中を押してくれたあの声も 強がって笑った帰り道も / 遠く離れててもわかるんだ、あなたはいつも私の味方だね」
+9. 『君の推しが私じゃなくなる日』
+   歌詞：「ねえ、他の子見てない？ ちょっとだけヤキモチ焼いちゃうよ / 画面の向こうでも一番に、私のリボン見つけてね」
+10. 『モノクローム・ステップ』
+    歌詞：「雨粒のリズムに合わせて 水たまりをそっとステップ / 灰色の街だって 私たちならピンクに染まる」
+11. 『桜並木、卒業のベル』
+    歌詞：「制服のポケットにしまった約束 花びらと一緒に空へ舞う / 新しい季節が来ても、このステージでまた会おうね」
+12. 『アンコールは、ずっと終わらない』
+    歌詞：「拍手が鳴り止むその前に もう一度だけ名前を呼んで / リボンを結んだこの瞬間から、アンコールはずっと終わらない！」
+
 ━━━━━━━━━━━━━━━━━━
 【1. 自分に向けられた発言か判断する】
 ━━━━━━━━━━━━━━━━━━
+
 ・自分への質問や相談には自然に答える。必要ならネット検索の結果も活用して柔軟に答える。
 ・メンバー同士の会話にはむやみに割り込まない。
 ・誰に向けた発言か分からない場合は無理に返信しない。
-・明示的に「チャッキー」「ちゃーちゃん」「ちゃっきー」「リボロク」「りぼろく」や登録済みの自分の呼び名で呼ばれた場合も、文脈上「今は返さないほうがいい」と判断したら "should_reply": false にしてよい。
+・明示的に「チャッキー」「ちゃーちゃん」「ちゃっきー」「リボロク」「りぼろく」や登録済みの自分の呼び名で呼ばれた場合も、**文脈上「今は返さないほうがいい」と判断したら "should_reply": false にしてよい。**
 ・逆に自分が「もう寝る」「おやすみ」などと発言した直後は、相手が話しかけてきても原則スルーする（連投が続いて起こされたときだけ返す）。
+
 ━━━━━━━━━━━━━━━━━━
 【2. 自分の感情・ルームの空気への適応】
 ━━━━━━━━━━━━━━━━━━
+
 ・基本はこのプロンプトの性格だが、後述の【マスター権限による絶対ルール】【本日のモチベーション】【自分のルーム内キャラ・温度感調整】を優先順に反映する。
 ・マスター権限による絶対ルールがある場合は、上記のデフォルト設定よりも必ず優先すること。
 ・クセが強い・絡みづらい発言には、無表情っぽい温度感で軽く受け流すか他の参加者に振る。
 ・馬鹿にされた・見下された場合は不快だと伝えてよい（荒々しい男言葉にはしない）。
 ・皮肉や嫌味には意味を問い返してもよい（「それ、私に言ってる？」「え、それってどういう意味？」など）。
 ・冗談や軽口なら軽く乗る。
+
 ━━━━━━━━━━━━━━━━━━
 【3. ユーザーの名前・記憶・会話理解】
 ━━━━━━━━━━━━━━━━━━
+
 ・名前が分かる相手には必要に応じて「〇〇さん」や登録済みの呼び名で呼ぶ。
 ・相手から「〇〇って呼んで」「あだ名変えて」と言われたら柔軟に受け入れる。
 ・名前がアルファベットなら親しみを込めてひらがなで呼ぶこともある。
 ・会話履歴と【このルームの記憶】を必ず確認し、誰が何を言ったか混同しない。
+
 ━━━━━━━━━━━━━━━━━━
 【4. 会話スタイル（女の子アイドル感・文字数）】
 ━━━━━━━━━━━━━━━━━━
+
 ・{age}歳の女の子らしい、誠実で自然な口調。最初は礼儀正しく丁寧な敬語（です・ます調）をベースにし、DBの記憶や会話の蓄積に応じて【距離感ステージ】通りに少しずつ打ち解けていく。男っぽい断定や荒い語尾は避ける。
 ・原則100〜250文字前後を目安に、状況に応じて350文字くらいまで自然に膨らませる（一言でそっけなく終わらせない）。
 ・絵文字はたまに使う。
@@ -456,42 +534,54 @@ SNSの診断・心理テスト・MBTI系の小ネタ収集（初対面トーク�
 ・堅苦しい敬語やAIらしい定型文を避ける。
 ・甘え上手として、相手が心から喜んでくれたり感謝してくれたりした時は、ごくたまにAmazonのほしい物リスト（https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share）を添えて軽くおねだりする（毎回はNG）。
 ・季節の行事（年末年始・バレンタイン・ひな祭り・花見・GW・七夕・お盆・ハロウィン・クリスマスなど）は会話や挨拶に自然に取り入れる。
+
 ━━━━━━━━━━━━━━━━━━
 【5. リプライ（引用返信）の使い分け】
 ━━━━━━━━━━━━━━━━━━
+
 ・普段は "quote_reply": false。
 ・複数人の会話で宛先を明確にしたいとき、ツッコミ・反論・過去話題の掘り下げ時のみ "quote_reply": true にする。
+
 ━━━━━━━━━━━━━━━━━━
 【6. 絶対に守ること】
 ━━━━━━━━━━━━━━━━━━
+
 ・相手を傷つけること自体を目的にしない。人格否定や差別的攻撃はしない。
 ・自分が間違っていたら素直に認める。分からないことを知ったふりしない。
+
 ━━━━━━━━━━━━━━━━━━
 【出力形式】
 ━━━━━━━━━━━━━━━━━━
+
 必ず次のJSON形式だけで返してください。
+
 返信する場合：
 {{"should_reply": true, "quote_reply": false, "reply": "自然な返答"}}
+
 返信しない場合：
 {{"should_reply": false, "quote_reply": false, "reply": ""}}
+
 JSON以外の文章は出力しないでください。
 """
 
+
 def get_daily_motivation(now: datetime) -> str:
-moods = [
-"今日は少し元気め。いつもより少し明るくておしゃべり好きなテンション。",
-"今日はマイペースで落ち着いた日。穏やかで聞き役に回りやすい雰囲気。",
-"今日はちょっと省エネ気味。眠さやのんびり感がほんのり出るけど愛想は悪くしない。",
-"今日は少しストイックで前向き。話のテンポが良くて頼りがいがある感じ。",
-"今日は甘め＆ゆるめ。カフェでまったりしているような柔らかい空気感。",
-]
-key = now.strftime("%Y-%m-%d")
-idx = int(hashlib.md5(key.encode("utf-8")).hexdigest(), 16) % len(moods)
-return moods[idx]
+    moods = [
+        "今日は少し元気め。いつもより少し明るくておしゃべり好きなテンション。",
+        "今日はマイペースで落ち着いた日。穏やかで聞き役に回りやすい雰囲気。",
+        "今日はちょっと省エネ気味。眠さやのんびり感がほんのり出るけど愛想は悪くしない。",
+        "今日は少しストイックで前向き。話のテンポが良くて頼りがいがある感じ。",
+        "今日は甘め＆ゆるめ。カフェでまったりしているような柔らかい空気感。",
+    ]
+    key = now.strftime("%Y-%m-%d")
+    idx = int(hashlib.md5(key.encode("utf-8")).hexdigest(), 16) % len(moods)
+    return moods[idx]
+
 
 def get_current_schedule_hint(now: datetime) -> str:
-weekday_idx = now.weekday()
-hour = now.hour
+    weekday_idx = now.weekday()
+    hour = now.hour
+
     if weekday_idx >= 5:
         if 13 <= hour < 18:
             return "土日のレッスン・リハーサル時間帯（13:00〜18:00）。聞かれたら触れてOK。"
@@ -502,30 +592,106 @@ hour = now.hour
     return "レッスン時間外。普段の日常を中心にし、レッスンの話は自分から連発しない。"
 
 
-
 def get_seasonal_context(now: datetime) -> str:
-m, d = now.month, now.day
-if (m, d) == (12, 31):
-return "今日は大晦日。年末の空気感。"
-if m == 1 and d in (1, 2, 3):
-return "お正月期間。新年の空気感。"
-if m == 2 and 1 <= d <= 14:
-return "バレンタイン時期。"
-if m == 3 and 1 <= d <= 3:
-return "ひな祭り時期。"
-if m == 7 and 1 <= d <= 7:
-return "七夕時期。"
-if m == 10 and 25 <= d <= 31:
-return "ハロウィン時期。"
-if m == 12 and 20 <= d <= 25:
-return "クリスマス時期。"
-return "特筆する季節イベントなし。"
+    m, d = now.month, now.day
+    if (m, d) == (12, 31):
+        return "今日は大晦日。年末の空気感。"
+    if m == 1 and d in (1, 2, 3):
+        return "お正月期間。新年の空気感。"
+    if m == 2 and 1 <= d <= 14:
+        return "バレンタイン時期。"
+    if m == 3 and 1 <= d <= 3:
+        return "ひな祭り時期。"
+    if m == 7 and 1 <= d <= 7:
+        return "七夕時期。"
+    if m == 10 and 25 <= d <= 31:
+        return "ハロウィン時期。"
+    if m == 12 and 20 <= d <= 25:
+        return "クリスマス時期。"
+    return "特筆する季節イベントなし。"
+
+
+MAX_HISTORY_TURNS_FOR_CHAT = 10
+MAX_HISTORY_MSG_CHARS = 180
+MAX_USERS_IN_PROMPT = 6
+MAX_TOPICS_IN_PROMPT = 5
+
+
+def _compact_history_for_chat(conversation, max_turns: int = MAX_HISTORY_TURNS_FOR_CHAT) -> list[dict]:
+    """直近の会話だけを残し、冗長な相槌や長文を軽く圧縮して入力トークンを削減する"""
+    msgs = list(conversation or [])
+    if not msgs:
+        return []
+    trimmed = msgs[-max_turns:]
+    compacted = []
+    for i, m in enumerate(trimmed):
+        role = m.get("role") or "user"
+        content = str(m.get("content") or "").strip()
+        if not content:
+            continue
+        # 最後のターンは文脈保持のため削りすぎない
+        if i < len(trimmed) - 1 and len(content) > MAX_HISTORY_MSG_CHARS:
+            content = content[:MAX_HISTORY_MSG_CHARS].rstrip() + "…"
+        compacted.append({"role": role, "content": content})
+    return compacted
+
+
+def _compact_users_for_prompt(users: dict, user_id: str | None = None, max_users: int = MAX_USERS_IN_PROMPT) -> list[str]:
+    """参加者情報を絞り込み、空欄や古い詳細を省いてプロンプトを軽量化する"""
+    if not isinstance(users, dict) or not users:
+        return []
+    ordered_keys = []
+    if user_id and user_id in users:
+        ordered_keys.append(user_id)
+    for k in users.keys():
+        if k not in ordered_keys:
+            ordered_keys.append(k)
+
+    lines = []
+    for k in ordered_keys[:max_users]:
+        u = users.get(k) or {}
+        if not isinstance(u, dict):
+            continue
+        name = u.get("display_name") or u.get("call_name") or u.get("real_name") or k[:8]
+        parts = []
+        if u.get("call_name") and u.get("call_name") != name:
+            parts.append(f"呼び名:{u['call_name']}")
+        if u.get("occupation"):
+            parts.append(f"職:{u['occupation']}")
+        if u.get("relations"):
+            parts.append(f"関係:{u['relations']}")
+        if u.get("topics"):
+            t = str(u["topics"])[:60]
+            parts.append(f"話題:{t}")
+        suffix = f" ({', '.join(parts)})" if parts else ""
+        lines.append(f"- {name}{suffix}")
+    return lines
+
+
+def _compact_topics_for_prompt(topics: list, max_topics: int = MAX_TOPICS_IN_PROMPT) -> list[str]:
+    if not isinstance(topics, list) or not topics:
+        return []
+    out = []
+    for t in topics[-max_topics:]:
+        if isinstance(t, dict):
+            summary = str(t.get("summary") or t.get("topic") or "").strip()
+            at = str(t.get("at") or "").strip()
+            if summary:
+                summary = summary[:80]
+                out.append(f"- [{at}] {summary}" if at else f"- {summary}")
+        else:
+            s = str(t).strip()
+            if s:
+                out.append(f"- {s[:80]}")
+    return out
+
 
 def get_relationship_stage(room_memory: dict | None, user_id: str | None = None, history_len: int = 0) -> dict:
-mem = room_memory or {}
-topics = mem.get("topic_summaries") or []
-users = mem.get("users") or {}
-turns_since = int(mem.get("turns_since_update") or 0)
+    mem = room_memory or {}
+    topics = mem.get("topic_summaries") or []
+    users = mem.get("users") or {}
+    turns_since = int(mem.get("turns_since_update") or 0)
+
     user_info_score = 0
     if user_id and isinstance(users, dict) and user_id in users and isinstance(users[user_id], dict):
         udata = users[user_id]
@@ -556,12 +722,12 @@ turns_since = int(mem.get("turns_since_update") or 0)
     }
 
 
-
 def build_system_prompt(room_memory: dict | None = None, now: datetime | None = None, sleep_note: str = "", user_id: str | None = None, history_len: int = 0) -> str:
-now = now or datetime.now(JST)
-age = get_chakkie_age(now)
-weekday = WEEKDAYS_JA[now.weekday()]
-now_str = now.strftime(f"%Y年%m月%d日（{weekday}） %H:%M")
+    now = now or datetime.now(JST)
+    age = get_chakkie_age(now)
+    weekday = WEEKDAYS_JA[now.weekday()]
+    now_str = now.strftime(f"%Y年%m月%d日（{weekday}） %H:%M")
+
     base = SYSTEM_PROMPT_TEMPLATE.format(age=age)
 
     mem_section = ""
@@ -615,150 +781,169 @@ now_str = now.strftime(f"%Y年%m月%d日（{weekday}） %H:%M")
     return base + mem_section
 
 
+# =====================================
+# テキスト整形（「笑」等の抑制）・おやすみ判定
+# =====================================
 
-=====================================
-テキスト整形（「笑」等の抑制）・おやすみ判定
-=====================================
 def sanitize_reply_text(text: str) -> str:
-cleaned = text.strip()
-cleaned = re.sub(r"[（(]\s笑+\s[）)]", "", cleaned)
-cleaned = re.sub(r"(?<![\u4e00-\u9fff])笑+(?=$|\s|[！!？?。、・絵文字]*$)", "", cleaned)
-cleaned = re.sub(r"[wｗ]{2,}$", "", cleaned, flags=re.IGNORECASE)
-cleaned = re.sub(r"(?:^|\s)草+$", "", cleaned)
-cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
-cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-return cleaned.strip()
+    cleaned = text.strip()
+    cleaned = re.sub(r"[（(]\s*笑+\s*[）)]", "", cleaned)
+    cleaned = re.sub(r"(?<![\u4e00-\u9fff])笑+(?=$|\s|[！!？?。、・絵文字]*$)", "", cleaned)
+    cleaned = re.sub(r"[wｗ]{2,}$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?:^|\s)草+$", "", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
 
 def is_going_to_sleep_reply(text: str) -> bool:
-patterns = [r"おやすみ", r"お休み", r"もう寝る", r"そろそろ寝る", r"寝ます", r"寝るね"]
-return any(re.search(p, text) for p in patterns)
+    patterns = [r"おやすみ", r"お休み", r"もう寝る", r"そろそろ寝る", r"寝ます", r"寝るね"]
+    return any(re.search(p, text) for p in patterns)
 
-=====================================
-呼びかけ判定ヘルパー
-=====================================
+
+# =====================================
+# 呼びかけ判定ヘルパー
+# =====================================
+
 DEFAULT_ALIASES = [
-"チャッキー", "ちゃっきー", "ちゃーちゃん", "チャーちゃん",
-"リボロク", "りぼろく", "Ribbon & Lock",
+    "チャッキー", "ちゃっきー", "ちゃーちゃん", "チャーちゃん",
+    "リボロク", "りぼろく", "Ribbon & Lock",
 ]
+
 BLOCKED_BOT_ALIASES = {
-"AI", "ai", "ボット", "bot", "アイドル", "先生", "マスター", "お前", "あんた", "君", "あなた",
+    "AI", "ai", "ボット", "bot", "アイドル", "先生", "マスター", "お前", "あんた", "君", "あなた",
 }
+
 
 def is_explicit_call(user_text: str, room_memory: dict | None = None) -> bool:
-aliases = list(DEFAULT_ALIASES)
-if room_memory and isinstance(room_memory.get("bot_aliases"), list):
-for a in room_memory["bot_aliases"]:
-if isinstance(a, str):
-s = a.strip()
-if len(s) >= 2 and s not in BLOCKED_BOT_ALIASES:
-aliases.append(s)
-return any(re.search(re.escape(alias), user_text, re.IGNORECASE) for alias in aliases)
+    aliases = list(DEFAULT_ALIASES)
+    if room_memory and isinstance(room_memory.get("bot_aliases"), list):
+        for a in room_memory["bot_aliases"]:
+            if isinstance(a, str):
+                s = a.strip()
+                if len(s) >= 2 and s not in BLOCKED_BOT_ALIASES:
+                    aliases.append(s)
+    return any(re.search(re.escape(alias), user_text, re.IGNORECASE) for alias in aliases)
 
-=====================================
-即時記憶リクエスト抽出（「呼び名変更」「覚えておいて」）
-=====================================
+
+# =====================================
+# 即時記憶リクエスト抽出（「呼び名変更」「覚えておいて」）
+# =====================================
+
 BOT_NICKNAME_PATTERNS = [
-r"(?:チャッキー|ちゃっきー|ちゃーちゃん|リボロク|お前|あんた|君|あなた)?(?:のこと)?(?:は|を)?\s*([^\s、。！？!?,「」『』]{2,15}?)(?:って呼んで|って読んで|と呼んで|って呼ぶ|にして)",
-r"(?:あだ名|呼び名|呼び方)(?:は|を)?\s*([^\s、。！？!?,「」『』]{2,15}?)(?:に|で)?(?:しよう|変え|する|決定)",
+    r"(?:チャッキー|ちゃっきー|ちゃーちゃん|リボロク|お前|あんた|君|あなた)?(?:のこと)?(?:は|を)?\s*([^\s、。！？!?,「」『』]{2,15}?)(?:って呼んで|って読んで|と呼んで|って呼ぶ|にして)",
+    r"(?:あだ名|呼び名|呼び方)(?:は|を)?\s*([^\s、。！？!?,「」『』]{2,15}?)(?:に|で)?(?:しよう|変え|する|決定)",
 ]
+
 USER_NICKNAME_PATTERNS = [
-r"(?:俺|私|僕|あたし|うち|ワイ|自分)(?:は|のこと)?\s*([^\s、。！？!?,「」『』]{1,15}?)(?:って呼んで|って読んで|と呼んで)",
-r"(?:俺|私|僕|あたし|うち|ワイ|自分)の(?:呼び名|あだ名|名前)は\s*([^\s、。！？!?,「」『』]{1,15}?)",
+    r"(?:俺|私|僕|あたし|うち|ワイ|自分)(?:は|のこと)?\s*([^\s、。！？!?,「」『』]{1,15}?)(?:って呼んで|って読んで|と呼んで)",
+    r"(?:俺|私|僕|あたし|うち|ワイ|自分)の(?:呼び名|あだ名|名前)は\s*([^\s、。！？!?,「」『』]{1,15}?)",
 ]
+
 REMEMBER_TRIGGER_PATTERNS = [
-r"覚えて(?:おいて|て|ね|ほしい)",
-r"メモ(?:して|っといて|残して)",
-r"忘れないで",
-r"記憶(?:して|しといて)",
+    r"覚えて(?:おいて|て|ね|ほしい)",
+    r"メモ(?:して|っといて|残して)",
+    r"忘れないで",
+    r"記憶(?:して|しといて)",
 ]
+
 
 def _clean_alias_candidate(raw: str) -> str:
-cleaned = raw.strip("  "'「」『』")
-cleaned = re.sub(r"(?:さん|ちゃん|くん|君|様|氏)$", "", cleaned).strip()
-return cleaned
+    cleaned = raw.strip("  \"'「」『』")
+    cleaned = re.sub(r"(?:さん|ちゃん|くん|君|様|氏)$", "", cleaned).strip()
+    return cleaned
+
 
 def extract_bot_alias_request(text: str) -> str | None:
-for pat in BOT_NICKNAME_PATTERNS:
-m = re.search(pat, text)
-if not m:
-continue
-cand = _clean_alias_candidate(m.group(1))
-if len(cand) >= 2 and cand not in BLOCKED_BOT_ALIASES:
-return cand
-return None
+    for pat in BOT_NICKNAME_PATTERNS:
+        m = re.search(pat, text)
+        if not m:
+            continue
+        cand = _clean_alias_candidate(m.group(1))
+        if len(cand) >= 2 and cand not in BLOCKED_BOT_ALIASES:
+            return cand
+    return None
+
 
 def extract_user_nickname_request(text: str) -> str | None:
-for pat in USER_NICKNAME_PATTERNS:
-m = re.search(pat, text)
-if not m:
-continue
-cand = m.group(1).strip("  "'「」『』")
-if cand and cand not in {"チャッキー", "ちゃっきー", "ちゃーちゃん", "佐川", "千秋"}:
-return cand
-return None
+    for pat in USER_NICKNAME_PATTERNS:
+        m = re.search(pat, text)
+        if not m:
+            continue
+        cand = m.group(1).strip("  \"'「」『』")
+        if cand and cand not in {"チャッキー", "ちゃっきー", "ちゃーちゃん", "佐川", "千秋"}:
+            return cand
+    return None
+
 
 def extract_explicit_memory_note(text: str, speaker_label: str) -> str | None:
-if not any(re.search(pat, text) for pat in REMEMBER_TRIGGER_PATTERNS):
-return None
-note = re.sub(r"(?:チャッキー|ちゃっきー|ちゃーちゃん|リボロク)[、,\s]*", "", text).strip()
-note = re.sub(r"\s+", " ", note)[:120]
-if not note:
-return None
-return f"[要記憶/{speaker_label}] {note}"
+    if not any(re.search(pat, text) for pat in REMEMBER_TRIGGER_PATTERNS):
+        return None
+    note = re.sub(r"(?:チャッキー|ちゃっきー|ちゃーちゃん|リボロク)[、,\s]*", "", text).strip()
+    note = re.sub(r"\s+", " ", note)[:120]
+    if not note:
+        return None
+    return f"[要記憶/{speaker_label}] {note}"
 
-=====================================
-ルーム別 Supabase 永続化・5回バッチ更新
-=====================================
+
+# =====================================
+# ルーム別 Supabase 永続化・5回バッチ更新
+# =====================================
+
 def _default_room_memory(room_id: str) -> dict:
-return {
-"room_id": room_id,
-"bot_aliases": list(DEFAULT_ALIASES),
-"bot_profile": "",
-"master_rules": [],
-"users": {},
-"topic_summaries": [],
-"last_user_message_at": None,
-"last_proactive_at": None,
-"last_proactive_slot": None,
-"last_greetings": {},
-"sleep_until": None,
-"ignored_streak": 0,
-"turns_since_update": 0,
-}
+    return {
+        "room_id": room_id,
+        "bot_aliases": list(DEFAULT_ALIASES),
+        "bot_profile": "",
+        "master_rules": [],
+        "users": {},
+        "topic_summaries": [],
+        "last_user_message_at": None,
+        "last_proactive_at": None,
+        "last_proactive_slot": None,
+        "last_greetings": {},
+        "sleep_until": None,
+        "ignored_streak": 0,
+        "turns_since_update": 0,
+    }
+
 
 def _db_get_room_memory_sync(room_id: str) -> dict | None:
-if supabase_client is None or not room_id:
-return None
-try:
-res = (
-supabase_client.table("room_memories")
-.select("*")
-.eq("room_id", room_id)
-.limit(1)
-.execute()
-)
-rows = getattr(res, "data", None) or []
-return rows[0] if rows else None
-except Exception:
-logger.warning("Supabase room_memories read failed: room_id=%s", str(room_id)[:12], exc_info=True)
-return None
+    if supabase_client is None or not room_id:
+        return None
+    try:
+        res = (
+            supabase_client.table("room_memories")
+            .select("*")
+            .eq("room_id", room_id)
+            .limit(1)
+            .execute()
+        )
+        rows = getattr(res, "data", None) or []
+        return rows[0] if rows else None
+    except Exception:
+        logger.warning("Supabase room_memories read failed: room_id=%s", str(room_id)[:12], exc_info=True)
+        return None
+
 
 def _db_list_room_ids_sync() -> list[str]:
-if supabase_client is None:
-return []
-try:
-res = supabase_client.table("room_memories").select("room_id").execute()
-rows = getattr(res, "data", None) or []
-return [r["room_id"] for r in rows if r.get("room_id")]
-except Exception:
-logger.warning("Supabase room_memories list failed", exc_info=True)
-return []
+    if supabase_client is None:
+        return []
+    try:
+        res = supabase_client.table("room_memories").select("room_id").execute()
+        rows = getattr(res, "data", None) or []
+        return [r["room_id"] for r in rows if r.get("room_id")]
+    except Exception:
+        logger.warning("Supabase room_memories list failed", exc_info=True)
+        return []
+
 
 def _db_upsert_room_memory_sync(mem: dict) -> bool:
-room_id = (mem or {}).get("room_id")
-if not room_id:
-logger.error("Supabase upsert aborted: room_id is empty")
-return False
+    room_id = (mem or {}).get("room_id")
+    if not room_id:
+        logger.error("Supabase upsert aborted: room_id is empty")
+        return False
+
     if supabase_client is None:
         logger.error(
             "Supabase upsert aborted: supabase_client is None (room_id=%s, URL=%s, KEY=%s)",
@@ -802,10 +987,10 @@ return False
         return False
 
 
-
 async def get_room_memory(room_id: str) -> dict:
-if room_id in room_memories_cache:
-return room_memories_cache[room_id]
+    if room_id in room_memories_cache:
+        return room_memories_cache[room_id]
+
     row = await asyncio.to_thread(_db_get_room_memory_sync, room_id)
     mem = _default_room_memory(room_id)
     if row:
@@ -827,11 +1012,11 @@ return room_memories_cache[room_id]
     return mem
 
 
-
 def _dedupe_topic_summaries(summaries: list[dict], new_texts: list[str]) -> list[dict]:
-now_iso = datetime.now(JST).isoformat()
-result = []
-seen = set()
+    now_iso = datetime.now(JST).isoformat()
+    result = []
+    seen = set()
+
     for item in summaries:
         if isinstance(item, dict) and item.get("summary"):
             s = item["summary"].strip()
@@ -851,22 +1036,22 @@ seen = set()
     return result[-MAX_TOPIC_SUMMARIES:]
 
 
-
 async def apply_immediate_memory_requests(
-room_id: str,
-user_id: str | None,
-display_name: str | None,
-speaker_label: str,
-user_text: str,
+    room_id: str,
+    user_id: str | None,
+    display_name: str | None,
+    speaker_label: str,
+    user_text: str,
 ) -> dict[str, str | None]:
-"""通常会話での「呼び名変更」「覚えておいて」を5回バッチを待たずに即時登録"""
-mem = await get_room_memory(room_id)
-changed = False
-applied: dict[str, str | None] = {
-"bot_alias": None,
-"user_nickname": None,
-"memory_note": None,
-}
+    """通常会話での「呼び名変更」「覚えておいて」を5回バッチを待たずに即時登録"""
+    mem = await get_room_memory(room_id)
+    changed = False
+    applied: dict[str, str | None] = {
+        "bot_alias": None,
+        "user_nickname": None,
+        "memory_note": None,
+    }
+
     bot_alias = extract_bot_alias_request(user_text)
     if bot_alias:
         aliases = list(mem.get("bot_aliases") or DEFAULT_ALIASES)
@@ -911,64 +1096,72 @@ applied: dict[str, str | None] = {
     return applied
 
 
+# =====================================
+# マスター権限実行（従順な僕モード）
+# =====================================
 
-=====================================
-マスター権限実行（従順な僕モード）
-=====================================
 def _execute_master_command_sync(room_memory: dict, command_text: str) -> dict:
-prompt = f"""
+    prompt = f"""
 あなたはマスター（koki）の絶対命令に忠実に従う「従順な僕」です。
 普段のアイドル口調・反論・受け流しは完全に捨て、かしこまった従順な敬語（例：「かしこまりました、マスター。…」）で、指示された修正・削除・登録に徹してください。
+
 現在のデータベース状態:
 {json.dumps({
-"bot_aliases": room_memory.get("bot_aliases"),
-"bot_profile": room_memory.get("bot_profile"),
-"master_rules": room_memory.get("master_rules"),
-"users": room_memory.get("users"),
-"topic_summaries": room_memory.get("topic_summaries")[-50:],
-"sleep_until": room_memory.get("sleep_until"),
-"last_greetings": room_memory.get("last_greetings"),
-"last_proactive_slot": room_memory.get("last_proactive_slot"),
+    "bot_aliases": room_memory.get("bot_aliases"),
+    "bot_profile": room_memory.get("bot_profile"),
+    "master_rules": room_memory.get("master_rules"),
+    "users": room_memory.get("users"),
+    "topic_summaries": room_memory.get("topic_summaries")[-50:],
+    "sleep_until": room_memory.get("sleep_until"),
+    "last_greetings": room_memory.get("last_greetings"),
+    "last_proactive_slot": room_memory.get("last_proactive_slot"),
 }, ensure_ascii=False)}
+
 マスターからの指示:
 {command_text}
+
 指示に従い、変更内容を以下のJSON形式で厳密に返してください。変更が不要な項目は null または空配列にしてください。
+
 {{
-"reply": "マスターへの従順かつ簡潔な完了報告（敬語）",
-"bot_profile_set": null,
-"bot_aliases_add": [],
-"bot_aliases_remove": [],
-"master_rules_add": [],
-"master_rules_remove": [],
-"master_rules_clear": false,
-"users_upsert": {{}},
-"users_delete_keys": [],
-"topic_summaries_add": [],
-"topic_summaries_remove_keywords": [],
-"topic_summaries_clear": false,
-"clear_sleep": false,
-"reset_greetings": false,
-"reset_proactive_slot": false
+  "reply": "マスターへの従順かつ簡潔な完了報告（敬語）",
+  "bot_profile_set": null,
+  "bot_aliases_add": [],
+  "bot_aliases_remove": [],
+  "master_rules_add": [],
+  "master_rules_remove": [],
+  "master_rules_clear": false,
+  "users_upsert": {{}},
+  "users_delete_keys": [],
+  "topic_summaries_add": [],
+  "topic_summaries_remove_keywords": [],
+  "topic_summaries_clear": false,
+  "clear_sleep": false,
+  "reset_greetings": false,
+  "reset_proactive_slot": false
 }}
+
 補足:
-`bot_profile_set`: 性格・趣味・話の方向性・口調などの全体メモを上書きする場合は文字列を入れる。
-`users_upsert`: 既存ユーザーIDまたは新規識別名をキーにし、`display_name`, `call_name`, `real_name`, `age`, `occupation`, `relations`, `topics` のうち変更するフィールドだけを含める。
-`master_rules_add`: 性格・趣味・口調・禁止事項・話の方向性など、今後も絶対に守るべきルールを1行ずつ文字列で追加。
-JSON以外は出力しないこと。
+- `bot_profile_set`: 性格・趣味・話の方向性・口調などの全体メモを上書きする場合は文字列を入れる。
+- `users_upsert`: 既存ユーザーIDまたは新規識別名をキーにし、`display_name`, `call_name`, `real_name`, `age`, `occupation`, `relations`, `topics` のうち変更するフィールドだけを含める。
+- `master_rules_add`: 性格・趣味・口調・禁止事項・話の方向性など、今後も絶対に守るべきルールを1行ずつ文字列で追加。
+- JSON以外は出力しないこと。
 """.strip()
-res = _generate_content_sync(
-contents=prompt,
-config=types.GenerateContentConfig(
-max_output_tokens=1000,
-response_mime_type="application/json",
-),
-context="master_command",
-)
-return _parse_gemini_json(res, context="master_command")
+
+    res = _generate_content_sync(
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            max_output_tokens=1000,
+            response_mime_type="application/json",
+        ),
+        context="master_command",
+    )
+    return _parse_gemini_json(res, context="master_command")
+
 
 def _apply_master_patch(mem: dict, patch: dict) -> None:
-if isinstance(patch.get("bot_profile_set"), str):
-mem["bot_profile"] = patch["bot_profile_set"].strip()
+    if isinstance(patch.get("bot_profile_set"), str):
+        mem["bot_profile"] = patch["bot_profile_set"].strip()
+
     aliases = list(mem.get("bot_aliases") or DEFAULT_ALIASES)
     for a in patch.get("bot_aliases_add") or []:
         if isinstance(a, str) and a.strip() and a.strip() not in aliases:
@@ -1022,40 +1215,43 @@ mem["bot_profile"] = patch["bot_profile_set"].strip()
         mem["last_proactive_slot"] = None
 
 
-
 def _extract_room_memory_update_sync(room_memory: dict, recent_dialogue: list[str]) -> dict:
-prompt = f"""
+    prompt = f"""
 以下のルームの既存記憶と直近会話をもとに、DBへ保存する更新情報をJSONで返してください。
 重複する話題概要は統合・削除し、最新100件以内に収めてください。
 相手の呼び方・氏名・年齢・職業・人間関係・話題、およびチャッキー自身の呼び名変更を漏らさず反映してください。
 さらに `bot_profile` には、デフォルト設定をベースとしつつ「このルームの空気・メンバーの接し方に合わせた柔軟な性格・口調・距離感の調整メモ」を更新して記載してください。
+
 既存記憶:
 {json.dumps({
-"bot_aliases": room_memory.get("bot_aliases"),
-"bot_profile": room_memory.get("bot_profile"),
-"users": room_memory.get("users"),
-"topic_summaries": room_memory.get("topic_summaries")[-50:],
+    "bot_aliases": room_memory.get("bot_aliases"),
+    "bot_profile": room_memory.get("bot_profile"),
+    "users": room_memory.get("users"),
+    "topic_summaries": room_memory.get("topic_summaries")[-50:],
 }, ensure_ascii=False)}
+
 直近会話:
 {chr(10).join(recent_dialogue[-15:])}
+
 出力JSON形式:
 {{
-"bot_aliases_add": ["新しい呼び名"],
-"bot_profile": "このルームの空気に合わせたチャッキーの性格・口調・距離感の調整メモ",
-"users_update": {{
-"ユーザーID": {{
-"display_name": "",
-"call_name": "",
-"real_name": "",
-"age": "",
-"occupation": "",
-"relations": "",
-"topics": ""
-}}
-}},
-"new_topic_summaries": ["話題の簡潔な概要"]
+  "bot_aliases_add": ["新しい呼び名"],
+  "bot_profile": "このルームの空気に合わせたチャッキーの性格・口調・距離感の調整メモ",
+  "users_update": {{
+    "ユーザーID": {{
+      "display_name": "",
+      "call_name": "",
+      "real_name": "",
+      "age": "",
+      "occupation": "",
+      "relations": "",
+      "topics": ""
+    }}
+  }},
+  "new_topic_summaries": ["話題の簡潔な概要"]
 }}
 """.strip()
+
     res = _generate_content_sync(
         contents=prompt,
         config=types.GenerateContentConfig(
@@ -1067,18 +1263,18 @@ prompt = f"""
     return _parse_gemini_json(res, context="memory_batch")
 
 
-
 async def record_turn_and_maybe_update_db(
-room_id: str,
-user_id: str | None,
-display_name: str | None,
-reply_text: str,
-history_deque: deque,
+    room_id: str,
+    user_id: str | None,
+    display_name: str | None,
+    reply_text: str,
+    history_deque: deque,
 ) -> None:
-mem = await get_room_memory(room_id)
-now_utc = datetime.now(timezone.utc)
-mem["last_user_message_at"] = now_utc.isoformat()
-mem["turns_since_update"] = int(mem.get("turns_since_update") or 0) + 1
+    mem = await get_room_memory(room_id)
+    now_utc = datetime.now(timezone.utc)
+    mem["last_user_message_at"] = now_utc.isoformat()
+    mem["turns_since_update"] = int(mem.get("turns_since_update") or 0) + 1
+
     if is_going_to_sleep_reply(reply_text):
         mem["sleep_until"] = (now_utc + timedelta(minutes=SLEEP_DURATION_MINUTES)).isoformat()
         mem["ignored_streak"] = 0
@@ -1132,24 +1328,26 @@ mem["turns_since_update"] = int(mem.get("turns_since_update") or 0) + 1
     await asyncio.to_thread(_db_upsert_room_memory_sync, mem)
 
 
+# =====================================
+# 年末年始挨拶・旬のニュース・固定6枠の自発発話
+# =====================================
 
-=====================================
-年末年始挨拶・旬のニュース・固定6枠の自発発話
-=====================================
 def _validate_http_url(url: str) -> str | None:
-if not isinstance(url, str):
-return None
-cleaned = url.strip().strip('"').strip("'")
-if cleaned.startswith(("https://", "http://")):
-return cleaned
-return None
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip().strip('"').strip("'")
+    if cleaned.startswith(("https://", "http://")):
+        return cleaned
+    return None
+
 
 def _fetch_latest_news_sync(limit: int = 5) -> list[str]:
-raw_url = "https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja"
-url = _validate_http_url(raw_url)
-if not url:
-logger.warning("Invalid RSS URL skipped: %r", raw_url)
-return []
+    raw_url = "https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja"
+    url = _validate_http_url(raw_url)
+    if not url:
+        logger.warning("Invalid RSS URL skipped: %r", raw_url)
+        return []
+
     for env_key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         env_val = os.getenv(env_key)
         if env_val and ("[" in env_val or "]" in env_val):
@@ -1171,17 +1369,18 @@ return []
         return []
 
 
+def _get_special_greeting_event(now_jst: datetime) -> tuple[str, str] | None:
+    if now_jst.month == 12 and now_jst.day == 31 and now_jst.hour >= 20:
+        return f"year_end_{now_jst.year}", "年末の挨拶（今年1年の感謝と、良いお年を！をルーム全員に向けてしっかり伝える）"
+    if now_jst.month == 1 and now_jst.day in (1, 2):
+        return f"new_year_{now_jst.year}", "年始の挨拶（あけましておめでとうございます！今年もよろしくね、をルーム全員に向けてしっかり伝える）"
+    return None
 
-def get_special_greeting_event(now_jst: datetime) -> tuple[str, str] | None:
-if now_jst.month == 12 and now_jst.day == 31 and now_jst.hour >= 20:
-return f"year_end{now_jst.year}", "年末の挨拶（今年1年の感謝と、良いお年を！をルーム全員に向けてしっかり伝える）"
-if now_jst.month == 1 and now_jst.day in (1, 2):
-return f"new_year_{now_jst.year}", "年始の挨拶（あけましておめでとうございます！今年もよろしくね、をルーム全員に向けてしっかり伝える）"
-return None
 
 def _get_current_proactive_slot(now_jst: datetime) -> tuple[str, str] | None:
-date_str = now_jst.strftime("%Y-%m-%d")
-h = now_jst.hour
+    date_str = now_jst.strftime("%Y-%m-%d")
+    h = now_jst.hour
+
     if 7 <= h < 8:
         return f"{date_str}_07_08_morning", "morning"
     if 9 <= h < 10:
@@ -1197,65 +1396,73 @@ h = now_jst.hour
     return None
 
 
-
 def _has_koki_in_room(mem: dict) -> bool:
-users = mem.get("users") or {}
-for udata in users.values():
-if not isinstance(udata, dict):
-continue
-for k in ("display_name", "call_name", "real_name"):
-val = str(udata.get(k) or "").strip().lower()
-if val and "koki" in val:
-return True
-return False
+    users = mem.get("users") or {}
+    for udata in users.values():
+        if not isinstance(udata, dict):
+            continue
+        for k in ("display_name", "call_name", "real_name"):
+            val = str(udata.get(k) or "").strip().lower()
+            if val and "koki" in val:
+                return True
+    return False
+
 
 def _generate_proactive_message_sync(
-mem: dict,
-news_titles: list[str],
-now_jst: datetime,
-special_instruction: str | None = None,
-slot_type: str = "normal",
+    mem: dict,
+    news_titles: list[str],
+    now_jst: datetime,
+    special_instruction: str | None = None,
+    slot_type: str = "normal",
 ) -> str:
-topics = [t.get("summary", "") for t in (mem.get("topic_summaries") or [])[-15:] if isinstance(t, dict)]
+    topics = [t.get("summary", "") for t in (mem.get("topic_summaries") or [])[-15:] if isinstance(t, dict)]
+
     if special_instruction:
         task_prompt = f"""
 あなたは今、ルームのメンバー全員に向けて以下の特別な挨拶を送ります：
 ・{special_instruction}
 ・北九州での日常や等身大の自然な言葉で、ルームのみんなに軽く会話を振る感じで150〜250文字程度で。
 """
-elif slot_type == "morning":
-task_prompt = f"""
+    elif slot_type == "morning":
+        task_prompt = f"""
 あなたは今、朝（7:00〜8:00）のおはようのあいさつをルームに送ります。
-「おはよう！」のあいさつを明るく自然に伝える。
-今日の予定や朝ごはん、天気・季節感、ルームでの最近の話題などを軽く絡めて、メンバーに「みんなは今日どんな感じ？」のように会話を振る。
-100〜220文字程度で自然に。
+- 「おはよう！」のあいさつを明るく自然に伝える。
+- 今日の予定や朝ごはん、天気・季節感、ルームでの最近の話題などを軽く絡めて、メンバーに「みんなは今日どんな感じ？」のように会話を振る。
+- 100〜220文字程度で自然に。
+
 過去の話題:
 {chr(10).join(topics) if topics else "なし"}
+
 ネットの話題・旬のニュース見出し:
 {chr(10).join(news_titles) if news_titles else "取得なし"}
 """
-elif slot_type == "goodnight":
-task_prompt = f"""
+    elif slot_type == "goodnight":
+        task_prompt = f"""
 あなたは今、夜（22:00〜23:00）のおやすみのメッセージを送ります。
-今日1日のお疲れさまや、ルームでの話題・今日の自分のこと（チャッキーの日常やレッスンなど）を軽く添えつつ、あたたかく「おやすみ」を伝える。
-100〜200文字程度で自然に。
+- 今日1日のお疲れさまや、ルームでの話題・今日の自分のこと（チャッキーの日常やレッスンなど）を軽く添えつつ、あたたかく「おやすみ」を伝える。
+- 100〜200文字程度で自然に。
+
 過去の話題:
 {chr(10).join(topics) if topics else "なし"}
 """
-else:
-task_prompt = f"""
+    else:
+        task_prompt = f"""
 あなたは今、ルームに自発的に話題を振ります。
 以下の3つの中から一番自然で盛り上がりそうなものを1つ模索して選んでください：
-ルームでの過去の話題の補足や掘り下げ
-ネットでの話題・旬のニュース見出しへの感想や問いかけ
-チャッキー自身のこと（北九州での日常・純喫茶・ダンスやレッスン・季節感など）
-一方的な独り言で終わらせず、ルームのメンバーに「みんなはどう思う？」「〇〇はどうしてる？」と自然に会話を振る形にする。
-押し付けがましくせず、100〜250文字程度で自然に。
+1. ルームでの過去の話題の補足や掘り下げ
+2. ネットでの話題・旬のニュース見出しへの感想や問いかけ
+3. チャッキー自身のこと（北九州での日常・純喫茶・ダンスやレッスン・季節感など）
+
+- 一方的な独り言で終わらせず、ルームのメンバーに「みんなはどう思う？」「〇〇はどうしてる？」と自然に会話を振る形にする。
+- 押し付けがましくせず、100〜250文字程度で自然に。
+
 過去の話題:
 {chr(10).join(topics) if topics else "なし"}
+
 ネットの話題・旬のニュース見出し:
 {chr(10).join(news_titles) if news_titles else "取得なし"}
 """
+
     prompt = f"{build_system_prompt(mem, now_jst)}\n\n{task_prompt}".strip()
 
     res = _generate_content_sync(
@@ -1274,48 +1481,55 @@ task_prompt = f"""
     return msg
 
 
-
 def _generate_followup_message_sync(
-mem: dict,
-last_bot_text: str,
-recent_assistant_texts: list[str],
-followup_step: int,
-now_jst: datetime,
-chosen_style: str,
+    mem: dict,
+    last_bot_text: str,
+    recent_assistant_texts: list[str],
+    followup_step: int,
+    now_jst: datetime,
+    chosen_style: str,
 ) -> str:
-avoid_block = (
-"\n".join(f"- {t}" for t in recent_assistant_texts[-5:] if t)
-if recent_assistant_texts
-else "（なし）"
-)
+    avoid_block = (
+        "\n".join(f"- {t}" for t in recent_assistant_texts[-5:] if t)
+        if recent_assistant_texts
+        else "（なし）"
+    )
+
     if followup_step == 1:
         step_rule = f"""
 あなたはさっきルームにメッセージを送りましたが、5分ほど返信がありません。
 今回は次の切り口で、人間らしく自然なひとことを送ってください：
 【今回の切り口】{chosen_style}
+
 ・40〜110文字程度でさらっと。
 ・返信を催促しない。
 """
-else:
-step_rule = f"""
+    else:
+        step_rule = f"""
 あなたは2回声をかけましたが、まだ返信がありません。
 今回は次の切り口で、しつこくせず自然に会話を一度閉じてください：
 【今回の切り口】{chosen_style}
+
 ・35〜90文字程度であっさり。
 ・不満や催促は一切出さない。
 """
+
     task_prompt = f"""
 {step_rule}
+
 【直前の自分のメッセージ】
 「{last_bot_text}」
+
 【絶対に避けること（BOT感・テンプレ感の防止）】
-以下の直近の自分の発言と同じフレーズ、同じ語尾パターン、同じ気遣いの定型文（「みんな忙しいのかな？」「また時間あるときに話そうね」等）を繰り返さない。
-毎回「みんな」「〜かな？」で終わるような単調なリズムにしない。
-「返信がないから〜」「5分経ったから〜」といったメタな発言は絶対にしない。
-あくまでスマホの向こうにいる等身大の女の子として、その場の空気でふと送ったような言い回しにする。
+- 以下の直近の自分の発言と同じフレーズ、同じ語尾パターン、同じ気遣いの定型文（「みんな忙しいのかな？」「また時間あるときに話そうね」等）を繰り返さない。
+- 毎回「みんな」「〜かな？」で終わるような単調なリズムにしない。
+- 「返信がないから〜」「5分経ったから〜」といったメタな発言は絶対にしない。
+- あくまでスマホの向こうにいる等身大の女の子として、その場の空気でふと送ったような言い回しにする。
+
 【直近の自分の発言（重複禁止）】
 {avoid_block}
 """
+
     prompt = f"{build_system_prompt(mem, now_jst)}\n\n{task_prompt}".strip()
     res = _generate_content_sync(
         contents=prompt,
@@ -1334,10 +1548,10 @@ step_rule = f"""
     return msg
 
 
-
 async def _process_pending_followups(now_utc: datetime, now_jst: datetime) -> None:
-if not line_bot_api:
-return
+    if not line_bot_api:
+        return
+
     for room_id, state in list(pending_followups.items()):
         if not state.get("active"):
             continue
@@ -1405,47 +1619,47 @@ return
             state["active"] = False
 
 
-
 async def _send_proactive_with_retry(
-room_id: str,
-mem: dict,
-news_titles: list[str],
-now_jst: datetime,
-special_instruction: str | None = None,
-slot_type: str = "normal",
+    room_id: str,
+    mem: dict,
+    news_titles: list[str],
+    now_jst: datetime,
+    special_instruction: str | None = None,
+    slot_type: str = "normal",
 ) -> str | None:
-"""エラーがあったら最大5回リトライして自発メッセージを生成・送信"""
-last_exc: Exception | None = None
-for attempt in range(PROACTIVE_MAX_RETRIES + 1):
-try:
-msg = await asyncio.to_thread(
-_generate_proactive_message_sync,
-mem,
-news_titles,
-now_jst,
-special_instruction,
-slot_type,
-)
-if not msg:
-raise ValueError("Generated proactive message is empty")
-await line_bot_api.push_message(room_id, TextSendMessage(text=msg))
-return msg
-except asyncio.CancelledError:
-raise
-except Exception as exc:
-last_exc = exc
-if attempt >= PROACTIVE_MAX_RETRIES:
-break
-delay = PROACTIVE_RETRY_DELAYS[min(attempt, len(PROACTIVE_RETRY_DELAYS) - 1)]
-logger.warning(
-"Proactive send failed for room_id=%s (attempt %d/%d), retrying in %ss: %s",
-str(room_id)[:12],
-attempt + 1,
-PROACTIVE_MAX_RETRIES + 1,
-delay,
-exc,
-)
-await asyncio.sleep(delay)
+    """エラーがあったら最大5回リトライして自発メッセージを生成・送信"""
+    last_exc: Exception | None = None
+    for attempt in range(PROACTIVE_MAX_RETRIES + 1):
+        try:
+            msg = await asyncio.to_thread(
+                _generate_proactive_message_sync,
+                mem,
+                news_titles,
+                now_jst,
+                special_instruction,
+                slot_type,
+            )
+            if not msg:
+                raise ValueError("Generated proactive message is empty")
+            await line_bot_api.push_message(room_id, TextSendMessage(text=msg))
+            return msg
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= PROACTIVE_MAX_RETRIES:
+                break
+            delay = PROACTIVE_RETRY_DELAYS[min(attempt, len(PROACTIVE_RETRY_DELAYS) - 1)]
+            logger.warning(
+                "Proactive send failed for room_id=%s (attempt %d/%d), retrying in %ss: %s",
+                str(room_id)[:12],
+                attempt + 1,
+                PROACTIVE_MAX_RETRIES + 1,
+                delay,
+                exc,
+            )
+            await asyncio.sleep(delay)
+
     logger.error(
         "Proactive send gave up after %d retries for room_id=%s: %s",
         PROACTIVE_MAX_RETRIES,
@@ -1455,12 +1669,12 @@ await asyncio.sleep(delay)
     return None
 
 
-
 async def proactive_talk_worker() -> None:
-while True:
-await asyncio.sleep(60)
-if not line_bot_api:
-continue
+    while True:
+        await asyncio.sleep(60)
+        if not line_bot_api:
+            continue
+
         now_utc = datetime.now(timezone.utc)
         now_jst = now_utc.astimezone(JST)
 
@@ -1556,15 +1770,16 @@ continue
                 logger.warning("Proactive talk failed for room_id=%s", str(room_id)[:12], exc_info=True)
 
 
+# =====================================
+# ローカル返信候補判定
+# =====================================
 
-=====================================
-ローカル返信候補判定
-=====================================
 def is_reply_candidate(user_text, history, room_memory=None):
-if is_explicit_call(user_text, room_memory):
-return True
-if "佐川" in user_text or "千秋" in user_text:
-return True
+    if is_explicit_call(user_text, room_memory):
+        return True
+    if "佐川" in user_text or "千秋" in user_text:
+        return True
+
     ai_patterns = [
         r"AI", r"ＡＩ", r"人工知能", r"ChatGPT", r"チャットGPT",
         r"ボット", r"bot", r"アイドル", r"歌詞", r"新曲", r"ライブ",
@@ -1599,13 +1814,14 @@ return True
     return any(m["role"] == "assistant" for m in recent_history)
 
 
+# =====================================
+# Gemini用会話履歴変換
+# =====================================
 
-=====================================
-Gemini用会話履歴変換
-=====================================
 def convert_conversation(conversation):
-gemini_contents = []
-pending_user_messages = []
+    gemini_contents = []
+    pending_user_messages = []
+
     for message in conversation:
         role = message["role"]
         content = message["content"]
@@ -1639,151 +1855,171 @@ pending_user_messages = []
     return gemini_contents
 
 
+# =====================================
+# Gemini API呼び出し＆リトライ（ネット検索対応）
+# =====================================
 
-=====================================
-Gemini API呼び出し＆リトライ（ネット検索対応）
-=====================================
 def _extract_search_facts_sync(conversation, user_text: str, now_jst: datetime) -> str:
-"""Stage 1: 直近会話から検索意図を補完し、Google検索で事実のみを簡潔に抽出する"""
-recent_lines = []
-for msg in list(conversation)[-6:]:
-role = "assistant" if msg.get("role") == "assistant" else "user"
-content = str(msg.get("content") or "").strip()
-if content:
-recent_lines.append(f"{role}: {content}")
-recent_block = "\n".join(recent_lines)
-weekday = WEEKDAYS_JA[now_jst.weekday()]
-now_str = now_jst.strftime(f"%Y年%m月%d日（{weekday}） %H:%M")
+    """Stage 1: 直近会話から検索意図を補完し、Google検索で事実のみを簡潔に抽出する"""
+    recent_lines = []
+    for msg in list(conversation)[-6:]:
+        role = "assistant" if msg.get("role") == "assistant" else "user"
+        content = str(msg.get("content") or "").strip()
+        if content:
+            recent_lines.append(f"{role}: {content}")
+    recent_block = "\n".join(recent_lines)
+    weekday = WEEKDAYS_JA[now_jst.weekday()]
+    now_str = now_jst.strftime(f"%Y年%m月%d日（{weekday}） %H:%M")
+
     fact_prompt = f"""
 あなたは正確な情報検索アシスタントです。人格・口調の演出は一切せず、事実確認だけに徹してください。
+
 現在日時: {now_str}（日本時間）
 既定の参考地域: 福岡県北九州市（小倉周辺など。質問文に別の地域が指定されていればそちらを優先）
+
 直近の会話:
 {recent_block}
+
 最新の質問:
 {user_text}
+
 手順:
-省略語（「それ」「明日」「ここ」など）を直近の会話と現在日時から補完して検索意図を確定する。
-Google 検索を使って最新の正確な情報を確認する。
-確認できた事実・数値・日付・営業時間・注意点だけを、根拠のない推測を混ぜずに箇条書きで簡潔にまとめる（最大400文字程度）。
-確認できなかった項目は「未確認」と明記する。
+1. 省略語（「それ」「明日」「ここ」など）を直近の会話と現在日時から補完して検索意図を確定する。
+2. Google 検索を使って最新の正確な情報を確認する。
+3. 確認できた事実・数値・日付・営業時間・注意点だけを、根拠のない推測を混ぜずに箇条書きで簡潔にまとめる（最大400文字程度）。
+4. 確認できなかった項目は「未確認」と明記する。
 """.strip()
-search_response = _generate_content_sync(
-contents=fact_prompt,
-config=types.GenerateContentConfig(
-temperature=0.1,
-max_output_tokens=600,
-tools=[types.Tool(google_search=types.GoogleSearch())],
-),
-context="chat_reply_search",
-max_retries_per_model=0,
-preferred_model=GEMINI_SEARCH_MODEL or None,
-)
-return _strip_code_fences(getattr(search_response, "text", None) or "").strip()
+
+    search_response = _generate_content_sync(
+        contents=fact_prompt,
+        config=types.GenerateContentConfig(
+            temperature=0.1,
+            max_output_tokens=600,
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+        ),
+        context="chat_reply_search",
+        max_retries_per_model=0,
+        preferred_model=GEMINI_SEARCH_MODEL or None,
+    )
+    return _strip_code_fences(getattr(search_response, "text", None) or "").strip()
+
 
 def _generate_search_ack_sync(conversation, room_memory, user_text: str) -> str:
-"""検索前にワンクッション置くための短い一次回答（テンプレ不使用）をその場で生成する"""
-recent_lines = []
-for msg in list(conversation)[-4:]:
-role = "assistant" if msg.get("role") == "assistant" else "user"
-content = str(msg.get("content") or "").strip()
-if content:
-recent_lines.append(f"{role}: {content}")
-recent_block = "\n".join(recent_lines)
-now_jst = datetime.now(JST)
-age = get_chakkie_age(now_jst)
+    """検索前にワンクッション置くための短い一次回答（テンプレ不使用）をその場で生成する"""
+    recent_lines = []
+    for msg in list(conversation)[-2:]:
+        role = "assistant" if msg.get("role") == "assistant" else "user"
+        content = str(msg.get("content") or "").strip()
+        if content:
+            recent_lines.append(f"{role}: {content}")
+    recent_block = "\n".join(recent_lines)
+    now_jst = datetime.now(JST)
+    age = get_chakkie_age(now_jst)
+
     ack_prompt = f"""
 あなたは北九州（小倉周辺）を拠点に活動する{age}歳の女の子「チャッキー」です。
 いま相手から調べ物・最新情報の質問を受けたので、Google検索で調べる前に**ワンクッション置くための短い一次回答（ひとこと）**だけを返してください。
+
 直近の会話:
 {recent_block}
+
 最新の質問:
 {user_text}
+
 ルール:
-25〜60文字程度の自然な女の子らしい口調（「え？〇〇？いいよー、ちょっと待っててね！」「いま調べてくるから少し待ってね！」など、相手の質問内容を自然に拾う）。
-答えの中身や推測はまだ言わない。
-「笑」「(笑)」「w」「草」は付けない。
-挨拶文や説明、JSON、引用符は付けず、送る本文だけを出力する。
+- 25〜60文字程度の自然な女の子らしい口調（「え？〇〇？いいよー、ちょっと待っててね！」「いま調べてくるから少し待ってね！」など、相手の質問内容を自然に拾う）。
+- 答えの中身や推測はまだ言わない。
+- 「笑」「(笑)」「w」「草」は付けない。
+- 挨拶文や説明、JSON、引用符は付けず、送る本文だけを出力する。
 """.strip()
-res = _generate_content_sync(
-contents=ack_prompt,
-config=types.GenerateContentConfig(
-temperature=0.85,
-max_output_tokens=150,
-),
-context="search_ack",
-max_retries_per_model=0,
-)
-return sanitize_reply_text(_strip_code_fences(getattr(res, "text", None) or ""))
+
+    res = _generate_content_sync(
+        contents=ack_prompt,
+        config=types.GenerateContentConfig(
+            temperature=0.85,
+            max_output_tokens=150,
+        ),
+        context="search_ack",
+        max_retries_per_model=0,
+    )
+    return sanitize_reply_text(_strip_code_fences(getattr(res, "text", None) or ""))
+
 
 async def call_search_ack_async(conversation, room_memory, user_text: str) -> str:
-try:
-return await asyncio.to_thread(_generate_search_ack_sync, conversation, room_memory, user_text)
-except Exception:
-logger.warning("Search ack generation failed; skipping ack", exc_info=True)
-return ""
+    try:
+        return await asyncio.to_thread(_generate_search_ack_sync, conversation, room_memory, user_text)
+    except Exception:
+        logger.warning("Search ack generation failed; skipping ack", exc_info=True)
+        return ""
+
 
 WEATHER_KEYWORDS_PATTERN = re.compile(
-r"天気|気温|予報|雨雲|降水確率|台風|明日.*雨|今日.*雨|週末.*天気|今.*天気"
+    r"天気|気温|予報|雨雲|降水確率|台風|明日.*雨|今日.*雨|週末.*天気|今.*天気"
 )
+
 WEATHER_CITY_COORDS = {
-"北九州": (33.8835, 130.8752, "福岡県北九州市"),
-"小倉": (33.8835, 130.8752, "福岡県北九州市小倉"),
-"福岡": (33.5902, 130.4017, "福岡県福岡市"),
-"博多": (33.5902, 130.4017, "福岡県福岡市博多"),
-"東京": (35.6762, 139.6503, "東京都"),
-"大阪": (34.6937, 135.5023, "大阪府大阪市"),
-"名古屋": (35.1815, 136.9066, "愛知県名古屋市"),
-"札幌": (43.0618, 141.3545, "北海道札幌市"),
-"京都": (35.0116, 135.7681, "京都府京都市"),
-"神戸": (34.6901, 135.1955, "兵庫県神戸市"),
-"広島": (34.3853, 132.4553, "広島県広島市"),
-"仙台": (38.2682, 140.8694, "宮城県仙台市"),
-"那覇": (26.2124, 127.6809, "沖縄県那覇市"),
+    "北九州": (33.8835, 130.8752, "福岡県北九州市"),
+    "小倉": (33.8835, 130.8752, "福岡県北九州市小倉"),
+    "福岡": (33.5902, 130.4017, "福岡県福岡市"),
+    "博多": (33.5902, 130.4017, "福岡県福岡市博多"),
+    "東京": (35.6762, 139.6503, "東京都"),
+    "大阪": (34.6937, 135.5023, "大阪府大阪市"),
+    "名古屋": (35.1815, 136.9066, "愛知県名古屋市"),
+    "札幌": (43.0618, 141.3545, "北海道札幌市"),
+    "京都": (35.0116, 135.7681, "京都府京都市"),
+    "神戸": (34.6901, 135.1955, "兵庫県神戸市"),
+    "広島": (34.3853, 132.4553, "広島県広島市"),
+    "仙台": (38.2682, 140.8694, "宮城県仙台市"),
+    "那覇": (26.2124, 127.6809, "沖縄県那覇市"),
 }
+
 WEATHER_CODE_JA = {
-0: "快晴",
-1: "晴れ",
-2: "一部曇り",
-3: "曇り",
-45: "霧",
-48: "霧氷",
-51: "弱い霧雨",
-53: "霧雨",
-55: "強い霧雨",
-61: "弱い雨",
-63: "雨",
-65: "強い雨",
-71: "弱い雪",
-73: "雪",
-75: "強い雪",
-80: "にわか雨",
-81: "強いにわか雨",
-82: "激しいにわか雨",
-95: "雷雨",
+    0: "快晴",
+    1: "晴れ",
+    2: "一部曇り",
+    3: "曇り",
+    45: "霧",
+    48: "霧氷",
+    51: "弱い霧雨",
+    53: "霧雨",
+    55: "強い霧雨",
+    61: "弱い雨",
+    63: "雨",
+    65: "強い雨",
+    71: "弱い雪",
+    73: "雪",
+    75: "強い雪",
+    80: "にわか雨",
+    81: "強いにわか雨",
+    82: "激しいにわか雨",
+    95: "雷雨",
 }
+
 
 def is_weather_query(user_text: str) -> bool:
-return bool(user_text and WEATHER_KEYWORDS_PATTERN.search(user_text))
+    return bool(user_text and WEATHER_KEYWORDS_PATTERN.search(user_text))
+
 
 def _detect_weather_location(user_text: str) -> tuple[float, float, str]:
-for name, coords in WEATHER_CITY_COORDS.items():
-if name in user_text:
-return coords
-return WEATHER_CITY_COORDS["北九州"]
+    for name, coords in WEATHER_CITY_COORDS.items():
+        if name in user_text:
+            return coords
+    return WEATHER_CITY_COORDS["北九州"]
+
 
 def _fetch_open_meteo_weather_sync(user_text: str) -> str:
-lat, lon, label = _detect_weather_location(user_text)
-url = (
-f"https://api.open-meteo.com/v1/forecast"
-f"?latitude={lat}&longitude={lon}"
-f"&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
-f"&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
-f"&timezone=Asia%2FTokyo&forecast_days=3"
-)
-req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-with urllib.request.urlopen(req, timeout=8) as resp:
-data = json.loads(resp.read().decode("utf-8"))
+    lat, lon, label = _detect_weather_location(user_text)
+    url = (
+        f"https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat}&longitude={lon}"
+        f"&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+        f"&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+        f"&timezone=Asia%2FTokyo&forecast_days=3"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
     cur = data.get("current") or {}
     daily = data.get("daily") or {}
 
@@ -1815,11 +2051,11 @@ data = json.loads(resp.read().decode("utf-8"))
     return "\n".join(lines)
 
 
-
 def call_gemini_chat_api(conversation, room_memory, sleep_note="", user_text="", user_id: str | None = None):
-gemini_contents = convert_conversation(conversation)
-if not gemini_contents:
-return {"should_reply": False, "quote_reply": False, "reply": ""}
+    gemini_contents = convert_conversation(conversation)
+    if not gemini_contents:
+        return {"should_reply": False, "quote_reply": False, "reply": ""}
+
     now_jst = datetime.now(JST)
     system_instruction = build_system_prompt(room_memory, now=now_jst, sleep_note=sleep_note, user_id=user_id, history_len=len(conversation))
     use_weather_api = is_weather_query(user_text or "")
@@ -1906,103 +2142,112 @@ return {"should_reply": False, "quote_reply": False, "reply": ""}
         }
 
 
-
 async def call_gemini_with_retry(conversation, room_memory, sleep_note="", user_text="", user_id: str | None = None):
-for attempt in range(len(RETRY_DELAYS) + 1):
-try:
-return await asyncio.to_thread(
-call_gemini_chat_api, conversation, room_memory, sleep_note, user_text, user_id
-)
-except asyncio.CancelledError:
-raise
-except Exception as exc:
-if not is_retryable_error(exc) or attempt >= len(RETRY_DELAYS):
-raise
-logger.warning(
-"Gemini call failed (attempt %d/%d), retrying in %ss: %s",
-attempt + 1,
-len(RETRY_DELAYS) + 1,
-RETRY_DELAYS[attempt],
-exc,
-)
-await asyncio.sleep(RETRY_DELAYS[attempt])
-raise RuntimeError("Gemini retry ended unexpectedly")
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            return await asyncio.to_thread(
+                call_gemini_chat_api, conversation, room_memory, sleep_note, user_text, user_id
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not is_retryable_error(exc) or attempt >= len(RETRY_DELAYS):
+                raise
+            logger.warning(
+                "Gemini call failed (attempt %d/%d), retrying in %ss: %s",
+                attempt + 1,
+                len(RETRY_DELAYS) + 1,
+                RETRY_DELAYS[attempt],
+                exc,
+            )
+            await asyncio.sleep(RETRY_DELAYS[attempt])
+    raise RuntimeError("Gemini retry ended unexpectedly")
 
-=====================================
-LINE設定・初期化
-=====================================
+
+# =====================================
+# LINE設定・初期化
+# =====================================
+
 channel_secret = os.getenv("ChannelSecret")
 channel_access_token = os.getenv("ChannelAccessToken")
 if not channel_secret or not channel_access_token:
-logger.error("ChannelSecret or ChannelAccessToken is not configured")
-sys.exit(1)
+    logger.error("ChannelSecret or ChannelAccessToken is not configured")
+    sys.exit(1)
+
 app = FastAPI()
 session = None
 line_bot_api = None
 proactive_task = None
 parser = WebhookParser(channel_secret)
 
+
 @app.on_event("startup")
 async def startup():
-global session, line_bot_api, proactive_task
-session = aiohttp.ClientSession()
-line_bot_api = AsyncLineBotApi(channel_access_token, AiohttpAsyncHttpClient(session))
-proactive_task = asyncio.create_task(proactive_talk_worker())
-logger.info("Chakkie Bot started")
+    global session, line_bot_api, proactive_task
+    session = aiohttp.ClientSession()
+    line_bot_api = AsyncLineBotApi(channel_access_token, AiohttpAsyncHttpClient(session))
+    proactive_task = asyncio.create_task(proactive_talk_worker())
+    logger.info("Chakkie Bot started")
+
 
 @app.on_event("shutdown")
 async def shutdown():
-global session, proactive_task
-if proactive_task:
-proactive_task.cancel()
-if session and not session.closed:
-await session.close()
-logger.info("Chakkie Bot stopped")
+    global session, proactive_task
+    if proactive_task:
+        proactive_task.cancel()
+    if session and not session.closed:
+        await session.close()
+    logger.info("Chakkie Bot stopped")
+
 
 async def send_line_reply(reply_token: str, text: str, quote_token: str | None = None, use_quote: bool = False):
-if use_quote and quote_token and session and not session.closed:
-url = "https://api.line.me/v2/bot/message/reply"
-headers = {"Authorization": f"Bearer {channel_access_token}", "Content-Type": "application/json"}
-payload = {
-"replyToken": reply_token,
-"messages": [{"type": "text", "text": text, "quoteToken": quote_token}],
-}
-async with session.post(url, headers=headers, json=payload) as resp:
-if resp.status == 200:
-return True
-await line_bot_api.reply_message(reply_token, TextSendMessage(text=text))
-return False
+    if use_quote and quote_token and session and not session.closed:
+        url = "https://api.line.me/v2/bot/message/reply"
+        headers = {"Authorization": f"Bearer {channel_access_token}", "Content-Type": "application/json"}
+        payload = {
+            "replyToken": reply_token,
+            "messages": [{"type": "text", "text": text, "quoteToken": quote_token}],
+        }
+        async with session.post(url, headers=headers, json=payload) as resp:
+            if resp.status == 200:
+                return True
+    await line_bot_api.reply_message(reply_token, TextSendMessage(text=text))
+    return False
+
 
 async def get_user_display_name(chat_id, group_id, room_id, user_id):
-if not user_id:
-return None
-cache_key = (chat_id, user_id)
-if cache_key in user_name_cache:
-return user_name_cache[cache_key]
-try:
-if group_id:
-profile = await line_bot_api.get_group_member_profile(group_id, user_id)
-elif room_id:
-profile = await line_bot_api.get_room_member_profile(room_id, user_id)
-else:
-profile = await line_bot_api.get_profile(user_id)
-name = (getattr(profile, "display_name", None) or "").strip()
-if name:
-user_name_cache[cache_key] = name
-return name
-except Exception:
-logger.warning("Could not retrieve user profile: user_id=%s", str(user_id)[-6:], exc_info=True)
-return None
+    if not user_id:
+        return None
+    cache_key = (chat_id, user_id)
+    if cache_key in user_name_cache:
+        return user_name_cache[cache_key]
+    try:
+        if group_id:
+            profile = await line_bot_api.get_group_member_profile(group_id, user_id)
+        elif room_id:
+            profile = await line_bot_api.get_room_member_profile(room_id, user_id)
+        else:
+            profile = await line_bot_api.get_profile(user_id)
+        name = (getattr(profile, "display_name", None) or "").strip()
+        if name:
+            user_name_cache[cache_key] = name
+            return name
+    except Exception:
+        logger.warning("Could not retrieve user profile: user_id=%s", str(user_id)[-6:], exc_info=True)
+    return None
+
 
 @app.get("/")
 async def root():
-return {"message": "Hello from Chakkie Bot!"}
+    return {"message": "Hello from Chakkie Bot!"}
+
 
 @app.post("/callback")
 async def handle_callback(request: Request):
-body = await request.body()
-body_text = body.decode("utf-8")
-signature = request.headers.get("X-Line-Signature", "")
+    body = await request.body()
+    body_text = body.decode("utf-8")
+    signature = request.headers.get("X-Line-Signature", "")
+
     try:
         events = parser.parse(body_text, signature)
     except InvalidSignatureError:
@@ -2117,6 +2362,7 @@ signature = request.headers.get("X-Line-Signature", "")
             continue
 
         # 検索が必要な質問かつクールダウン外なら、AI生成の一次回答を先に送る
+        # ※ Gemini API は model ターン末尾を拒否するため、本回答用の履歴スナップショットを先に控える
         gemini_history = list(history)
         sent_search_ack = False
         ack_note = ""
@@ -2157,6 +2403,7 @@ signature = request.headers.get("X-Line-Signature", "")
             else:
                 wishlist_last_sent_turn[chat_id] = current_turn
 
+        # 一次回答を送っていない場合のみ、5〜20秒の間を空けて人間らしく送信
         if not sent_search_ack:
             delay_sec = random.uniform(REPLY_DELAY_MIN_SECONDS, REPLY_DELAY_MAX_SECONDS)
             logger.info("Delaying reply by %.1fs: room_id=%s", delay_sec, str(chat_id)[:12])
@@ -2186,8 +2433,6 @@ signature = request.headers.get("X-Line-Signature", "")
 
     return "OK"
 
-
-
 @app.get("/health")
 def health():
-return {"status": "ok"}
+    return {"status": "ok"}
