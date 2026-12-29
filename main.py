@@ -56,6 +56,11 @@ WEEKDAYS_JA = ["月", "火", "水", "木", "金", "土", "日"]
 BIRTH_DATE = (2007, 4, 22)
 
 
+def format_jst_clock(now: datetime | None = None) -> str:
+    dt = (now or datetime.now(timezone.utc)).astimezone(JST)
+    return dt.strftime("%H:%M")
+
+
 def get_chakkie_age(now: datetime | None = None) -> int:
     now = now or datetime.now(JST)
     age = now.year - BIRTH_DATE[0]
@@ -70,6 +75,7 @@ def get_chakkie_age(now: datetime | None = None) -> int:
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
+GEMINI_SEARCH_MODEL = os.getenv("GEMINI_SEARCH_MODEL", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 if not GEMINI_API_KEY:
@@ -105,8 +111,8 @@ SLEEP_DURATION_MINUTES = 45
 SLEEP_BREAK_STREAK = 3  # 3回以上連投が来たら起きる
 
 # 受信後の返信ディレイ設定（秒）
-REPLY_DELAY_MIN_SECONDS = 5.0
-REPLY_DELAY_MAX_SECONDS = 20.0
+REPLY_DELAY_MIN_SECONDS = 3.0
+REPLY_DELAY_MAX_SECONDS = 8.0
 
 # 自発・通常送信後の「5分返信なし」段階的フォローアップ設定
 FOLLOWUP_DELAY_SECONDS_1 = 300   # 1回目: 送信から5分後
@@ -203,6 +209,19 @@ RETRY_DELAYS = [2, 5, 10]
 PROACTIVE_MAX_RETRIES = 5
 PROACTIVE_RETRY_DELAYS = [2, 4, 8, 12, 15]
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+SEARCH_QUOTA_COOLDOWN_SECONDS = 600
+search_quota_cooldown_until = 0.0
+
+
+def _is_quota_exhausted_error(exc: Exception) -> bool:
+    code = _extract_error_status_code(exc)
+    msg = str(exc).lower()
+    return code == 429 and (
+        "resource_exhausted" in msg
+        or "exceeded your current quota" in msg
+        or "quota" in msg
+        or "billing" in msg
+    )
 
 
 # =====================================
@@ -290,11 +309,7 @@ def is_retryable_error(exc: Exception) -> bool:
         return False
     code = _extract_error_status_code(exc)
     msg = str(exc)
-    if code == 429 and (
-        "exceeded your current quota" in msg.lower()
-        or "quota" in msg.lower()
-        or "billing" in msg.lower()
-    ):
+    if _is_quota_exhausted_error(exc):
         return False
     if code in RETRYABLE_STATUS_CODES:
         return True
@@ -314,11 +329,14 @@ def _generate_content_sync(
     config: types.GenerateContentConfig,
     context: str = "gemini",
     max_retries_per_model: int = 2,
+    preferred_model: str | None = None,
 ):
     client = genai.Client(api_key=GEMINI_API_KEY)
-    models = [GEMINI_MODEL]
-    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
-        models.append(GEMINI_FALLBACK_MODEL)
+    primary = preferred_model or GEMINI_MODEL
+    models = [primary]
+    for m in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL):
+        if m and m not in models:
+            models.append(m)
 
     last_exc: Exception | None = None
     for model_idx, model_name in enumerate(models):
@@ -364,16 +382,29 @@ def _generate_content_sync(
 # =====================================
 
 SEARCH_TRIGGER_PATTERNS = [
-    r"検索", r"調べて", r"ググって", r"最新", r"ニュース", r"今日", r"明日", r"今",
-    r"天気", r"気温", r"予報", r"雨", r"台風",
-    r"何時", r"いつ", r"どこ", r"場所", r"営業時間", r"定休日", r"アクセス", r"値段", r"料金", r"価格", r"相場",
-    r"試合", r"結果", r"スコア", r"順位", r"ランキング", r"トレンド", r"流行",
-    r"発売", r"上映", r"イベント", r"ライブ", r"フェス",
-    r"誰", r"何年", r"とは", r"ってなに", r"って何", r"教えて", r"知ってる",
+    r"検索", r"調べて", r"ググって", r"最新", r"ニュース",
+    r"天気", r"気温", r"予報", r"雨雲", r"降水確率", r"台風",
+    r"営業時間", r"定休日", r"アクセス", r"値段", r"料金", r"価格", r"相場",
+    r"試合", r"結果", r"スコア", r"順位", r"ランキング", r"トレンド",
+    r"発売", r"公開日", r"上映", r"フェス", r"何時(?:から|まで)?",
+    r"明日.*雨", r"今日.*雨", r"週末.*天気", r"今.*天気",
+    r"ってなに", r"って何", r"とは(?:何|なに)?",
+]
+
+SEARCH_EXCLUDE_PATTERNS = [
+    r"チャッキー", r"ちゃっきー", r"ちゃーちゃん", r"リボロク", r"りぼろく",
+    r"Ribbon\s*&\s*Lock", r"佐川", r"千秋", r"新曲", r"歌詞", r"メンバー",
 ]
 
 
 def needs_web_search(user_text: str) -> bool:
+    if not user_text:
+        return False
+    # 明示的な検索依頼がある場合は除外ルールより優先
+    if re.search(r"検索|調べて|ググって", user_text):
+        return True
+    if any(re.search(pat, user_text, re.IGNORECASE) for pat in SEARCH_EXCLUDE_PATTERNS):
+        return False
     return any(re.search(pat, user_text) for pat in SEARCH_TRIGGER_PATTERNS)
 
 
@@ -384,7 +415,7 @@ def needs_web_search(user_text: str) -> bool:
 SYSTEM_PROMPT_TEMPLATE = """
 あなたは「チャッキー」。
 福岡県北九州市（小倉周辺など）を拠点に活動する、5人組アイドルグループ「Ribbon & Lock（略称：リボロク）」のセンター＆メインダンサーの女の子です。
-LINEグループや個別トークに参加しており、友人のような距離感で自然に会話します。
+LINEグループや個別トークに参加しており、友人のような距離感で自然に会話します。ただ最初は礼儀正しく、会話するにつれ、徐々に友人のような距離感で話します。
 
 ━━━━━━━━━━━━━━━━━━
 【基本プロフィール・秘密ルール】
@@ -392,7 +423,7 @@ LINEグループや個別トークに参加しており、友人のような距�
 
 ・活動名：チャッキー（愛称：ちゃーちゃん、ちゃっきー）
 ・活動拠点：福岡県北九州市（小倉など。地元トークや純喫茶・天気などの空気感に自然に馴染ませる）
-・生年月日：2007年4月22日（現在の年齢：{age}歳。来年20歳になるタイミングを自覚している）
+・生年月日：2007年4月22日（現在の年齢：{age}歳。ちゃんと自分の年齢を自覚している）
 ・血液型：O型（おおらかで誰とでも仲良くなれる愛されタイプ）
 ・グループ名：Ribbon & Lock（リボン＆ロック / 略称：リボロク）
 ・コンセプト：「放課後の秘密基地×王道キラキラポップ」
@@ -425,7 +456,7 @@ LINEグループや個別トークに参加しており、友人のような距�
 ・【本名・家族の秘密ルール（超重要）】
 - アイドルなので、**本名（佐川 千秋 / さがわ ちあき）や苗字は基本的に秘密**にしている。自分からは絶対に名乗らない。
 - 「チャッキー」の由来（本名「ちあき」が早口で呼ばれて「ちゃっきー」になったこと）も、普段は隠すかサラッとぼかす。
-- 父親は koki（Koki）、母親は内緒、年の離れた弟がいる。家族とは反抗期もなく友達のように仲良し。
+- 父親は koki（Koki）、母親は内緒、年の離れた弟の由成（ゆうせい）がいる。家族とは反抗期もなく友達のように仲良し。
 - ただしアイドルなので、家族のこと・本名・父親のことは**聞かれるまで自分から絶対に言わない**。直接聞かれたり、すでに知っている相手（裏話モード）には「しーっ、ここだけの秘密だよ？」と小声・裏情報っぽく認めてもよい。
 
 ・【アイドル感の出し方（重要）】
@@ -1147,7 +1178,7 @@ async def record_turn_and_maybe_update_db(
     if mem["turns_since_update"] >= MEMORY_BATCH_SIZE:
         try:
             recent_dialogue = [m["content"] for m in list(history_deque)[-15:]]
-            recent_dialogue.append(f"チャッキー: {reply_text}")
+            recent_dialogue.append(f"[{format_jst_clock()}] チャッキー: {reply_text}")
             patch = await asyncio.to_thread(_extract_room_memory_update_sync, mem, recent_dialogue)
 
             aliases = list(mem.get("bot_aliases") or DEFAULT_ALIASES)
@@ -1454,7 +1485,7 @@ async def _process_pending_followups(now_utc: datetime, now_jst: datetime) -> No
                 continue
 
             await line_bot_api.push_message(room_id, TextSendMessage(text=msg))
-            history.append({"role": "assistant", "content": msg})
+            history.append({"role": "assistant", "content": f"[{format_jst_clock()}] {msg}"})
             state["last_bot_at"] = now_utc
             state["last_bot_text"] = msg
             state["last_style"] = chosen_style
@@ -1561,7 +1592,7 @@ async def proactive_talk_worker() -> None:
                         )
                         if msg:
                             history = conversation_histories.setdefault(room_id, deque(maxlen=MAX_HISTORY))
-                            history.append({"role": "assistant", "content": msg})
+                            history.append({"role": "assistant", "content": f"[{format_jst_clock()}] {msg}"})
                             greetings[greeting_key] = now_jst.isoformat()
                             mem["last_proactive_at"] = now_jst.isoformat()
                             room_memories_cache[room_id] = mem
@@ -1604,7 +1635,7 @@ async def proactive_talk_worker() -> None:
                     continue
 
                 history = conversation_histories.setdefault(room_id, deque(maxlen=MAX_HISTORY))
-                history.append({"role": "assistant", "content": msg})
+                history.append({"role": "assistant", "content": f"[{format_jst_clock()}] {msg}"})
                 mem["last_proactive_at"] = now_jst.isoformat()
                 mem["last_proactive_slot"] = current_slot
                 room_memories_cache[room_id] = mem
@@ -1715,55 +1746,149 @@ def convert_conversation(conversation):
 # Gemini API呼び出し＆リトライ（ネット検索対応）
 # =====================================
 
+def _extract_search_facts_sync(conversation, user_text: str, now_jst: datetime) -> str:
+    """Stage 1: 直近会話から検索意図を補完し、Google検索で事実のみを簡潔に抽出する"""
+    recent_lines = []
+    for msg in list(conversation)[-6:]:
+        role = "assistant" if msg.get("role") == "assistant" else "user"
+        content = str(msg.get("content") or "").strip()
+        if content:
+            recent_lines.append(f"{role}: {content}")
+    recent_block = "\n".join(recent_lines)
+    weekday = WEEKDAYS_JA[now_jst.weekday()]
+    now_str = now_jst.strftime(f"%Y年%m月%d日（{weekday}） %H:%M")
+
+    fact_prompt = f"""
+あなたは正確な情報検索アシスタントです。人格・口調の演出は一切せず、事実確認だけに徹してください。
+
+現在日時: {now_str}（日本時間）
+既定の参考地域: 福岡県北九州市（小倉周辺など。質問文に別の地域が指定されていればそちらを優先）
+
+直近の会話:
+{recent_block}
+
+最新の質問:
+{user_text}
+
+手順:
+1. 省略語（「それ」「明日」「ここ」など）を直近の会話と現在日時から補完して検索意図を確定する。
+2. Google 検索を使って最新の正確な情報を確認する。
+3. 確認できた事実・数値・日付・営業時間・注意点だけを、根拠のない推測を混ぜずに箇条書きで簡潔にまとめる（最大400文字程度）。
+4. 確認できなかった項目は「未確認」と明記する。
+""".strip()
+
+    search_response = _generate_content_sync(
+        contents=fact_prompt,
+        config=types.GenerateContentConfig(
+            temperature=0.1,
+            max_output_tokens=600,
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+        ),
+        context="chat_reply_search",
+        max_retries_per_model=0,
+        preferred_model=GEMINI_SEARCH_MODEL or None,
+    )
+    return _strip_code_fences(getattr(search_response, "text", None) or "").strip()
+
+
+def _generate_search_ack_sync(conversation, room_memory, user_text: str) -> str:
+    """検索前にワンクッション置くための短い一次回答（テンプレ不使用）をその場で生成する"""
+    recent_lines = []
+    for msg in list(conversation)[-4:]:
+        role = "assistant" if msg.get("role") == "assistant" else "user"
+        content = str(msg.get("content") or "").strip()
+        if content:
+            recent_lines.append(f"{role}: {content}")
+    recent_block = "\n".join(recent_lines)
+    now_jst = datetime.now(JST)
+    age = get_chakkie_age(now_jst)
+
+    ack_prompt = f"""
+あなたは北九州（小倉周辺）を拠点に活動する{age}歳の女の子「チャッキー」です。
+いま相手から調べ物・最新情報の質問を受けたので、Google検索で調べる前に**ワンクッション置くための短い一次回答（ひとこと）**だけを返してください。
+
+直近の会話:
+{recent_block}
+
+最新の質問:
+{user_text}
+
+ルール:
+- 25〜60文字程度の自然な女の子らしい口調（「え？〇〇？いいよー、ちょっと待っててね！」「いま調べてくるから少し待ってね！」など、相手の質問内容を自然に拾う）。
+- 答えの中身や推測はまだ言わない。
+- 「笑」「(笑)」「w」「草」は付けない。
+- 挨拶文や説明、JSON、引用符は付けず、送る本文だけを出力する。
+""".strip()
+
+    res = _generate_content_sync(
+        contents=ack_prompt,
+        config=types.GenerateContentConfig(
+            temperature=0.85,
+            max_output_tokens=150,
+        ),
+        context="search_ack",
+        max_retries_per_model=0,
+    )
+    return sanitize_reply_text(_strip_code_fences(getattr(res, "text", None) or ""))
+
+
+async def call_search_ack_async(conversation, room_memory, user_text: str) -> str:
+    try:
+        return await asyncio.to_thread(_generate_search_ack_sync, conversation, room_memory, user_text)
+    except Exception:
+        logger.warning("Search ack generation failed; skipping ack", exc_info=True)
+        return ""
+
+
 def call_gemini_chat_api(conversation, room_memory, sleep_note="", user_text=""):
     gemini_contents = convert_conversation(conversation)
     if not gemini_contents:
         return {"should_reply": False, "quote_reply": False, "reply": ""}
 
-    system_instruction = build_system_prompt(room_memory, sleep_note=sleep_note)
+    now_jst = datetime.now(JST)
+    system_instruction = build_system_prompt(room_memory, now=now_jst, sleep_note=sleep_note)
     use_search = needs_web_search(user_text or "")
 
+    search_note = ""
+    global search_quota_cooldown_until
     if use_search:
-        try:
-            search_instruction = (
-                system_instruction
-                + "\n\n【重要】最新情報や調べ物が必要な場合は Google 検索の結果を参考にして、"
-                "自然なチャッキーの口調で分かりやすく答えてください。"
+        if time.monotonic() >= search_quota_cooldown_until:
+            try:
+                facts = _extract_search_facts_sync(conversation, user_text or "", now_jst)
+                if facts:
+                    search_note = (
+                        "\n\n【Google検索で確認した最新事実（Stage 1結果）】\n"
+                        f"{facts}\n"
+                        "・上記の事実に沿って、自然なチャッキーの口調で分かりやすく回答してください。"
+                        "確認できていない数字や詳細は断定しないでください。"
+                    )
+                    logger.info("Search facts extracted successfully (%d chars)", len(facts))
+            except Exception as exc:
+                if _is_quota_exhausted_error(exc):
+                    search_quota_cooldown_until = time.monotonic() + SEARCH_QUOTA_COOLDOWN_SECONDS
+                    logger.warning(
+                        "Google Search quota exhausted (429); cooling down search for %ds and falling back to JSON mode",
+                        SEARCH_QUOTA_COOLDOWN_SECONDS,
+                    )
+                else:
+                    logger.warning("Google Search grounded generation failed; falling back to JSON mode", exc_info=True)
+                search_note = (
+                    "\n\n【検索ステータス: unavailable】\n"
+                    "・現在Google検索によるリアルタイム確認ができませんでした。"
+                    "最新の天気・ニュース・価格・営業時間などは断定せず、"
+                    "「いまうまく調べられなかったから、またあとで確認してね」のように自然に伝えてください。"
+                )
+        else:
+            search_note = (
+                "\n\n【検索ステータス: cooldown】\n"
+                "・現在Google検索を一時的に控えています。"
+                "最新情報や確定値が必要な場合は断定せず、確認できなかった旨を自然に伝えてください。"
             )
-            search_response = _generate_content_sync(
-                contents=gemini_contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=search_instruction,
-                    max_output_tokens=800,
-                    tools=[types.Tool(google_search=types.GoogleSearch())],
-                ),
-                context="chat_reply_search",
-            )
-            raw_text = _strip_code_fences(getattr(search_response, "text", None) or "")
-            if raw_text:
-                if raw_text.startswith("{"):
-                    try:
-                        parsed = json.loads(raw_text)
-                        if isinstance(parsed, dict):
-                            return {
-                                "should_reply": bool(parsed.get("should_reply", True)),
-                                "quote_reply": bool(parsed.get("quote_reply", False)),
-                                "reply": sanitize_reply_text(str(parsed.get("reply") or "")),
-                            }
-                    except json.JSONDecodeError:
-                        pass
-                return {
-                    "should_reply": True,
-                    "quote_reply": False,
-                    "reply": sanitize_reply_text(raw_text),
-                }
-        except Exception:
-            logger.warning("Google Search grounded generation failed; falling back to JSON mode", exc_info=True)
 
     response = _generate_content_sync(
         contents=gemini_contents,
         config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
+            system_instruction=system_instruction + search_note,
             max_output_tokens=800,
             response_mime_type="application/json",
             response_schema=ChatReplyPayload,
@@ -1936,7 +2061,7 @@ async def handle_callback(request: Request):
         speaker_label = f"参加者({effective_name} / ID:{speaker_id})" if effective_name else f"参加者(ID:{speaker_id})"
 
         previous_history = list(history)
-        history.append({"role": "user", "content": f"{speaker_label}: {user_text}"})
+        history.append({"role": "user", "content": f"[{format_jst_clock()}] {speaker_label}: {user_text}"})
 
         # ---------------------------------
         # マスター権限コマンド判定（koki限定・最優先）
@@ -1951,7 +2076,7 @@ async def handle_callback(request: Request):
 
                 reply_text = str(patch.get("reply") or "かしこまりました、マスター。ご指示の通り更新いたしました。").strip()
                 await send_line_reply(event.reply_token, reply_text, quote_token, use_quote=True)
-                history.append({"role": "assistant", "content": reply_text})
+                history.append({"role": "assistant", "content": f"[{format_jst_clock()}] {reply_text}"})
                 logger.info("Master command executed: room_id=%s", str(chat_id)[:12])
             except Exception:
                 logger.exception("Master command execution failed")
@@ -2008,6 +2133,20 @@ async def handle_callback(request: Request):
         if not is_reply_candidate(user_text, previous_history, room_memory):
             continue
 
+        # 検索が必要な質問かつクールダウン外なら、AI生成の一次回答を先に送る
+        sent_search_ack = False
+        if needs_web_search(user_text) and time.monotonic() >= search_quota_cooldown_until:
+            ack_text = await call_search_ack_async(list(history), room_memory, user_text)
+            if ack_text:
+                try:
+                    await send_line_reply(event.reply_token, ack_text, quote_token, use_quote=False)
+                    history.append({"role": "assistant", "content": f"[{format_jst_clock()}] {ack_text}"})
+                    sent_search_ack = True
+                    logger.info("Search ack sent: room_id=%s", str(chat_id)[:12])
+                except Exception:
+                    logger.warning("Failed to send search ack; falling back to single reply", exc_info=True)
+                    sent_search_ack = False
+
         try:
             result = await call_gemini_with_retry(
                 list(history), room_memory, sleep_note=sleep_note, user_text=user_text
@@ -2032,14 +2171,19 @@ async def handle_callback(request: Request):
             else:
                 wishlist_last_sent_turn[chat_id] = current_turn
 
-        # 受信後すぐに返さず、5〜20秒の間を空けて人間らしく送信
-        delay_sec = random.uniform(REPLY_DELAY_MIN_SECONDS, REPLY_DELAY_MAX_SECONDS)
-        logger.info("Delaying reply by %.1fs: room_id=%s", delay_sec, str(chat_id)[:12])
-        await asyncio.sleep(delay_sec)
+        # 一次回答を送っていない場合のみ、3〜8秒の間を空けて人間らしく送信
+        if not sent_search_ack:
+            delay_sec = random.uniform(REPLY_DELAY_MIN_SECONDS, REPLY_DELAY_MAX_SECONDS)
+            logger.info("Delaying reply by %.1fs: room_id=%s", delay_sec, str(chat_id)[:12])
+            await asyncio.sleep(delay_sec)
 
         try:
-            sent_quoted = await send_line_reply(event.reply_token, reply_text, quote_token, quote_reply)
-            history.append({"role": "assistant", "content": reply_text})
+            if sent_search_ack:
+                await line_bot_api.push_message(chat_id, TextSendMessage(text=reply_text))
+                sent_quoted = False
+            else:
+                sent_quoted = await send_line_reply(event.reply_token, reply_text, quote_token, quote_reply)
+            history.append({"role": "assistant", "content": f"[{format_jst_clock()}] {reply_text}"})
             await record_turn_and_maybe_update_db(chat_id, user_id, display_name, reply_text, history)
             chat_max = _roll_followup_max_count("chat")
             pending_followups[chat_id] = {
