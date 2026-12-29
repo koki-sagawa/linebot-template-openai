@@ -215,6 +215,10 @@ class ChatReplyPayload(BaseModel):
     reply: str = ""
 
 
+class ProactiveMessagePayload(BaseModel):
+    reply: str = ""
+
+
 def _strip_code_fences(text: str) -> str:
     cleaned = text.strip()
     if cleaned.startswith("```"):
@@ -255,6 +259,17 @@ def _parse_gemini_json(response, context: str = "gemini") -> dict:
         raise ValueError(f"Expected JSON object ({context}), got {type(parsed).__name__}")
 
     return parsed
+
+
+def _extract_reply_from_payload(data: dict, raw_response=None) -> str:
+    for key in ("reply", "message", "text", "content"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return sanitize_reply_text(val)
+    raw_text = _strip_code_fences(getattr(raw_response, "text", None) or "")
+    if raw_text and not raw_text.startswith("{"):
+        return sanitize_reply_text(raw_text)
+    return ""
 
 
 def _extract_error_status_code(exc: Exception) -> int | None:
@@ -479,7 +494,7 @@ LINEグループや個別トークに参加しており、友人のような距�
 ・絵文字はたまに使う。
 ・文末や語尾に「笑」「(笑)」「（笑）」「w」「草」を付けない。
 ・堅苦しい敬語やAIらしい定型文を避ける。
-・甘え上手として、相手が心から喜んでくれたり感謝してくれたりした時は、ごくたまにAmazonのほしい物リスト（[https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share](https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share)）を添えて軽くおねだりする（毎回はNG）。
+・甘え上手として、相手が心から喜んでくれたり感謝してくれたりした時は、ごくたまにAmazonのほしい物リスト（https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share）を添えて軽くおねだりする（毎回はNG）。
 ・季節の行事（年末年始・バレンタイン・ひな祭り・花見・GW・七夕・お盆・ハロウィン・クリスマスなど）は会話や挨拶に自然に取り入れる。
 
 ━━━━━━━━━━━━━━━━━━
@@ -1176,7 +1191,7 @@ def _validate_http_url(url: str) -> str | None:
 
 
 def _fetch_latest_news_sync(limit: int = 5) -> list[str]:
-    raw_url = "[https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja](https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja)"
+    raw_url = "https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja"
     url = _validate_http_url(raw_url)
     if not url:
         logger.warning("Invalid RSS URL skipped: %r", raw_url)
@@ -1212,16 +1227,6 @@ def _get_special_greeting_event(now_jst: datetime) -> tuple[str, str] | None:
 
 
 def _get_current_proactive_slot(now_jst: datetime) -> tuple[str, str] | None:
-    """
-    自発発話の時間枠（JST）:
-    - 7:00-8:00   (morning: おはようのあいさつ)
-    - 9:00-10:00  (normal)
-    - 12:00-13:00 (normal)
-    - 15:00-16:00 (normal)
-    - 18:00-20:00 (normal)
-    - 22:00-23:00 (goodnight: おやすみのメッセージ)
-    戻り値: (slot_key, slot_type)
-    """
     date_str = now_jst.strftime("%Y-%m-%d")
     h = now_jst.hour
 
@@ -1312,13 +1317,17 @@ def _generate_proactive_message_sync(
     res = _generate_content_sync(
         contents=prompt,
         config=types.GenerateContentConfig(
-            max_output_tokens=500,
+            max_output_tokens=700,
             response_mime_type="application/json",
+            response_schema=ProactiveMessagePayload,
         ),
         context="proactive_talk",
     )
     data = _parse_gemini_json(res, context="proactive_talk")
-    return sanitize_reply_text(str(data.get("reply") or ""))
+    msg = _extract_reply_from_payload(data, res)
+    if not msg:
+        logger.warning("Proactive JSON had no reply key: keys=%s", list(data.keys()))
+    return msg
 
 
 def _generate_followup_message_sync(
@@ -1374,14 +1383,18 @@ def _generate_followup_message_sync(
     res = _generate_content_sync(
         contents=prompt,
         config=types.GenerateContentConfig(
-            max_output_tokens=300,
+            max_output_tokens=500,
             temperature=0.95,
             response_mime_type="application/json",
+            response_schema=ProactiveMessagePayload,
         ),
         context="followup_talk",
     )
     data = _parse_gemini_json(res, context="followup_talk")
-    return sanitize_reply_text(str(data.get("reply") or ""))
+    msg = _extract_reply_from_payload(data, res)
+    if not msg:
+        logger.warning("Followup JSON had no reply key: keys=%s", list(data.keys()))
+    return msg
 
 
 async def _process_pending_followups(now_utc: datetime, now_jst: datetime) -> None:
@@ -1533,7 +1546,6 @@ async def proactive_talk_worker() -> None:
                 mem = await get_room_memory(room_id)
                 greetings = mem.setdefault("last_greetings", {})
 
-                # 季節ごとのイベント（年末年始など）は条件を変えず既存ロジックで送信
                 if special_event:
                     greeting_key, greeting_desc = special_event
                     if not greetings.get(greeting_key):
@@ -1564,15 +1576,12 @@ async def proactive_talk_worker() -> None:
                     continue
                 current_slot, slot_type = slot_info
 
-                # 各時間枠にはそれぞれのルームで1回のみ
                 if mem.get("last_proactive_slot") == current_slot:
                     continue
 
-                # 送信条件: ルームに koki がいること
                 if not _has_koki_in_room(mem):
                     continue
 
-                # 送信条件: 24時間以内にやり取りした履歴があること
                 last_msg_str = mem.get("last_user_message_at")
                 if not last_msg_str:
                     continue
@@ -1833,7 +1842,7 @@ async def shutdown():
 
 async def send_line_reply(reply_token: str, text: str, quote_token: str | None = None, use_quote: bool = False):
     if use_quote and quote_token and session and not session.closed:
-        url = "[https://api.line.me/v2/bot/message/reply](https://api.line.me/v2/bot/message/reply)"
+        url = "https://api.line.me/v2/bot/message/reply"
         headers = {"Authorization": f"Bearer {channel_access_token}", "Content-Type": "application/json"}
         payload = {
             "replyToken": reply_token,
