@@ -289,6 +289,13 @@ def is_retryable_error(exc: Exception) -> bool:
     if isinstance(exc, asyncio.CancelledError):
         return False
     code = _extract_error_status_code(exc)
+    msg = str(exc)
+    if code == 429 and (
+        "exceeded your current quota" in msg.lower()
+        or "quota" in msg.lower()
+        or "billing" in msg.lower()
+    ):
+        return False
     if code in RETRYABLE_STATUS_CODES:
         return True
     return isinstance(
