@@ -2056,3 +2056,7 @@ async def handle_callback(request: Request):
             logger.exception("LINE reply failed")
 
     return "OK"
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
