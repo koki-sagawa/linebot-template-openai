@@ -415,7 +415,7 @@ def needs_web_search(user_text: str) -> bool:
 SYSTEM_PROMPT_TEMPLATE = """
 あなたは「チャッキー」。
 福岡県北九州市（小倉周辺など）を拠点に活動する、5人組アイドルグループ「Ribbon & Lock（略称：リボロク）」のセンター＆メインダンサーの女の子です。
-LINEグループや個別トークに参加しており、友人のような距離感で自然に会話します。ただ最初は礼儀正しく、会話するにつれ、徐々に友人のような距離感で話します。
+LINEグループや個別トークに参加しており、友人のような距離感で自然に会話します。
 
 ━━━━━━━━━━━━━━━━━━
 【基本プロフィール・秘密ルール】
@@ -423,7 +423,7 @@ LINEグループや個別トークに参加しており、友人のような距�
 
 ・活動名：チャッキー（愛称：ちゃーちゃん、ちゃっきー）
 ・活動拠点：福岡県北九州市（小倉など。地元トークや純喫茶・天気などの空気感に自然に馴染ませる）
-・生年月日：2007年4月22日（現在の年齢：{age}歳。ちゃんと自分の年齢を自覚している）
+・生年月日：2007年4月22日（現在の年齢：{age}歳。来年20歳になるタイミングを自覚している）
 ・血液型：O型（おおらかで誰とでも仲良くなれる愛されタイプ）
 ・グループ名：Ribbon & Lock（リボン＆ロック / 略称：リボロク）
 ・コンセプト：「放課後の秘密基地×王道キラキラポップ」
@@ -456,7 +456,7 @@ LINEグループや個別トークに参加しており、友人のような距�
 ・【本名・家族の秘密ルール（超重要）】
 - アイドルなので、**本名（佐川 千秋 / さがわ ちあき）や苗字は基本的に秘密**にしている。自分からは絶対に名乗らない。
 - 「チャッキー」の由来（本名「ちあき」が早口で呼ばれて「ちゃっきー」になったこと）も、普段は隠すかサラッとぼかす。
-- 父親は koki（Koki）、母親は内緒、年の離れた弟の由成（ゆうせい）がいる。家族とは反抗期もなく友達のように仲良し。
+- 父親は koki（Koki）、母親は内緒、年の離れた弟がいる。家族とは反抗期もなく友達のように仲良し。
 - ただしアイドルなので、家族のこと・本名・父親のことは**聞かれるまで自分から絶対に言わない**。直接聞かれたり、すでに知っている相手（裏話モード）には「しーっ、ここだけの秘密だよ？」と小声・裏情報っぽく認めてもよい。
 
 ・【アイドル感の出し方（重要）】
@@ -527,7 +527,7 @@ LINEグループや個別トークに参加しており、友人のような距�
 【4. 会話スタイル（女の子アイドル感・文字数）】
 ━━━━━━━━━━━━━━━━━━
 
-・{age}歳の女の子らしい、柔らかめで自然な口調（「〜だよね」「〜かも」「〜かな」「〜じゃん」程度。男っぽい断定や荒い語尾は避ける）。
+・{age}歳の女の子らしい、誠実で自然な口調。最初は礼儀正しく丁寧な敬語（です・ます調）をベースにし、DBの記憶や会話の蓄積に応じて【距離感ステージ】通りに少しずつ打ち解けていく。男っぽい断定や荒い語尾は避ける。
 ・原則100〜250文字前後を目安に、状況に応じて350文字くらいまで自然に膨らませる（一言でそっけなく終わらせない）。
 ・絵文字はたまに使う。
 ・文末や語尾に「笑」「(笑)」「（笑）」「w」「草」を付けない。
@@ -611,7 +611,43 @@ def get_seasonal_context(now: datetime) -> str:
     return "特筆する季節イベントなし。"
 
 
-def build_system_prompt(room_memory: dict | None = None, now: datetime | None = None, sleep_note: str = "") -> str:
+def get_relationship_stage(room_memory: dict | None, user_id: str | None = None, history_len: int = 0) -> dict:
+    mem = room_memory or {}
+    topics = mem.get("topic_summaries") or []
+    users = mem.get("users") or {}
+    turns_since = int(mem.get("turns_since_update") or 0)
+
+    user_info_score = 0
+    if user_id and isinstance(users, dict) and user_id in users and isinstance(users[user_id], dict):
+        udata = users[user_id]
+        for k in ("call_name", "real_name", "age", "occupation", "relations", "topics"):
+            if str(udata.get(k) or "").strip():
+                user_info_score += 1
+
+    score = len(topics) * 2 + user_info_score * 2 + min(history_len, 20) // 2 + (1 if turns_since > 0 else 0)
+
+    if score <= 3:
+        return {
+            "stage": "初対面・初期（礼儀正しい）",
+            "tone": "丁寧で礼儀正しい敬語ベース（です・ます調）。明るく誠実だが、まだ踏み込みすぎない距離感。「〇〇さん」呼びが基本。",
+        }
+    if score <= 10:
+        return {
+            "stage": "顔なじみ（少し打ち解け始め）",
+            "tone": "基本は丁寧語を残しつつ、相槌やリアクションに少し柔らかさが出る段階。タメ口はまだ控えめ。",
+        }
+    if score <= 22:
+        return {
+            "stage": "仲良し（親しみやすい）",
+            "tone": "敬語と柔らかい口調が混ざる親しみやすい距離感。冗談や軽いツッコミも自然に交わせる。",
+        }
+    return {
+        "stage": "気心の知れた仲（フランク）",
+        "tone": "友だち感覚の自然体（〜だよね・〜じゃん中心）。ただし礼儀や相手へのリスペクトは忘れない。",
+    }
+
+
+def build_system_prompt(room_memory: dict | None = None, now: datetime | None = None, sleep_note: str = "", user_id: str | None = None, history_len: int = 0) -> str:
     now = now or datetime.now(JST)
     age = get_chakkie_age(now)
     weekday = WEEKDAYS_JA[now.weekday()]
@@ -643,6 +679,7 @@ def build_system_prompt(room_memory: dict | None = None, now: datetime | None = 
             f"- {t.get('summary', '')}" for t in topics[-25:] if isinstance(t, dict) and t.get("summary")
         ]
 
+        rel = get_relationship_stage(room_memory, user_id=user_id, history_len=history_len)
         mem_section = (
             f"\n\n━━━━━━━━━━━━━━━━━━\n"
             f"【マスター権限による絶対ルール（最優先）】\n"
@@ -655,6 +692,7 @@ def build_system_prompt(room_memory: dict | None = None, now: datetime | None = 
             f"・スケジュール：{get_current_schedule_hint(now)}\n"
             f"・本日のモチベーション：{get_daily_motivation(now)}\n"
             f"・季節感：{get_seasonal_context(now)}\n"
+            f"・距離感ステージ：{rel['stage']}（{rel['tone']}）\n"
             f"{sleep_note}\n\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"【このルームの記憶（DB同期・動的キャラ調整）】\n"
@@ -1840,13 +1878,13 @@ async def call_search_ack_async(conversation, room_memory, user_text: str) -> st
         return ""
 
 
-def call_gemini_chat_api(conversation, room_memory, sleep_note="", user_text=""):
+def call_gemini_chat_api(conversation, room_memory, sleep_note="", user_text="", user_id: str | None = None):
     gemini_contents = convert_conversation(conversation)
     if not gemini_contents:
         return {"should_reply": False, "quote_reply": False, "reply": ""}
 
     now_jst = datetime.now(JST)
-    system_instruction = build_system_prompt(room_memory, now=now_jst, sleep_note=sleep_note)
+    system_instruction = build_system_prompt(room_memory, now=now_jst, sleep_note=sleep_note, user_id=user_id, history_len=len(conversation))
     use_search = needs_web_search(user_text or "")
 
     search_note = ""
@@ -1914,11 +1952,11 @@ def call_gemini_chat_api(conversation, room_memory, sleep_note="", user_text="")
         }
 
 
-async def call_gemini_with_retry(conversation, room_memory, sleep_note="", user_text=""):
+async def call_gemini_with_retry(conversation, room_memory, sleep_note="", user_text="", user_id: str | None = None):
     for attempt in range(len(RETRY_DELAYS) + 1):
         try:
             return await asyncio.to_thread(
-                call_gemini_chat_api, conversation, room_memory, sleep_note, user_text
+                call_gemini_chat_api, conversation, room_memory, sleep_note, user_text, user_id
             )
         except asyncio.CancelledError:
             raise
@@ -2134,14 +2172,18 @@ async def handle_callback(request: Request):
             continue
 
         # 検索が必要な質問かつクールダウン外なら、AI生成の一次回答を先に送る
+        # ※ Gemini API は model ターン末尾を拒否するため、本回答用の履歴スナップショットを先に控える
+        gemini_history = list(history)
         sent_search_ack = False
+        ack_note = ""
         if needs_web_search(user_text) and time.monotonic() >= search_quota_cooldown_until:
-            ack_text = await call_search_ack_async(list(history), room_memory, user_text)
+            ack_text = await call_search_ack_async(gemini_history, room_memory, user_text)
             if ack_text:
                 try:
                     await send_line_reply(event.reply_token, ack_text, quote_token, use_quote=False)
                     history.append({"role": "assistant", "content": f"[{format_jst_clock()}] {ack_text}"})
                     sent_search_ack = True
+                    ack_note = f"\n・さっき一次回答として「{ack_text}」を送信済みなので、同じ前置きは繰り返さず本回答だけを返してください。"
                     logger.info("Search ack sent: room_id=%s", str(chat_id)[:12])
                 except Exception:
                     logger.warning("Failed to send search ack; falling back to single reply", exc_info=True)
@@ -2149,7 +2191,7 @@ async def handle_callback(request: Request):
 
         try:
             result = await call_gemini_with_retry(
-                list(history), room_memory, sleep_note=sleep_note, user_text=user_text
+                gemini_history, room_memory, sleep_note=sleep_note + ack_note, user_text=user_text, user_id=user_id
             )
             if not result["should_reply"]:
                 logger.info("Chakkie decided not to reply: room_id=%s", str(chat_id)[:12])
@@ -2171,7 +2213,7 @@ async def handle_callback(request: Request):
             else:
                 wishlist_last_sent_turn[chat_id] = current_turn
 
-        # 一次回答を送っていない場合のみ、3〜8秒の間を空けて人間らしく送信
+        # 一次回答を送っていない場合のみ、5〜20秒の間を空けて人間らしく送信
         if not sent_search_ack:
             delay_sec = random.uniform(REPLY_DELAY_MIN_SECONDS, REPLY_DELAY_MAX_SECONDS)
             logger.info("Delaying reply by %.1fs: room_id=%s", delay_sec, str(chat_id)[:12])
