@@ -3,6 +3,7 @@
 import os
 import sys
 import time
+import random
 import logging
 import asyncio
 import aiohttp
@@ -108,7 +109,21 @@ FOLLOWUP_DELAY_SECONDS_1 = 300   # 1回目: 送信から5分後
 FOLLOWUP_DELAY_SECONDS_2 = 420   # 2回目: 1回目から7分後
 FOLLOWUP_MAX_COUNT = 2           # 最大2回まで
 
-# room_id -> {"last_bot_at": datetime(UTC), "last_bot_text": str, "count": int, "active": bool}
+FOLLOWUP_STYLES_STEP1 = [
+    "さっきの話題に、ほんの少しだけ別の角度の補足をさらっと足す",
+    "「あ、そういえば」と思い出したように、チャッキー自身の小さな出来事（カフェ・移動・天気など）を1文だけ添える",
+    "さっきの質問に答えやすいように、軽い二択やヒントをひとつだけ出す",
+    "無理に返事を求めず、ゆるい独り言っぽく話題をちょっと広げる",
+]
+
+FOLLOWUP_STYLES_STEP2 = [
+    "忙しそうだなと察して、気遣う言葉をさらっと添えて引く（同じ挨拶フレーズは使わない）",
+    "「じゃあ私はレッスン（またはカフェ・家事など時間に合ったこと）行ってくるね！」のように自分の行動を理由にして自然に切り上げる",
+    "「あとでゆっくり話せたらいいな」くらいの軽さで、名残惜しくなりすぎずあっさり締める",
+    "「既読とか気にしなくて大丈夫だからね」と優しさを滲ませつつ、話題を一度そっと閉じる",
+]
+
+# room_id -> {"last_bot_at": datetime(UTC), "last_bot_text": str, "last_style": str|None, "count": int, "active": bool}
 pending_followups: dict[str, dict] = {}
 
 # ルーム別メモリキャッシュ（DB未接続時のフォールバック兼高速参照）
@@ -528,7 +543,7 @@ def build_system_prompt(room_memory: dict | None = None, now: datetime | None = 
             user_lines.append(
                 f"・{udata.get('call_name') or udata.get('display_name') or '不明'}(ID:{short_id}): "
                 f"氏名={udata.get('real_name') or '不明'} / 年齢={udata.get('age') or '不明'} / "
-                f"職業={udata.get('occupation') or '不明'} / 関係={udata.get('relations') or '不明'} / "
+                f"職業={udata.get('occupation') or '不明'} / 年齢/関係={udata.get('relations') or '不明'} / "
                 f"話題={udata.get('topics') or 'なし'}"
             )
 
@@ -1270,26 +1285,50 @@ def _generate_proactive_message_sync(
 def _generate_followup_message_sync(
     mem: dict,
     last_bot_text: str,
+    recent_assistant_texts: list[str],
     followup_step: int,
     now_jst: datetime,
+    chosen_style: str,
 ) -> str:
-    if followup_step == 1:
-        task_prompt = f"""
-あなたはさっきルームに次のメッセージを送りましたが、5分ほど返信がありません。
-直前の自分のメッセージ：
-「{last_bot_text}」
+    avoid_block = (
+        "\n".join(f"- {t}" for t in recent_assistant_texts[-5:] if t)
+        if recent_assistant_texts
+        else "（なし）"
+    )
 
-・しつこくならない程度に、さっきの話題の軽い補足や別の切り口のひとことを1つだけ添えてください。
-・プレッシャーをかけず、50〜120文字程度でさらっと自然に。
+    if followup_step == 1:
+        step_rule = f"""
+あなたはさっきルームにメッセージを送りましたが、5分ほど返信がありません。
+今回は次の切り口で、人間らしく自然なひとことを送ってください：
+【今回の切り口】{chosen_style}
+
+・40〜110文字程度でさらっと。
+・返信を催促しない。
 """
     else:
-        task_prompt = f"""
-あなたはさっきから2回ほどルームに声をかけましたが、まだ返信がありません。
-直前の自分のメッセージ：
+        step_rule = f"""
+あなたは2回声をかけましたが、まだ返信がありません。
+今回は次の切り口で、しつこくせず自然に会話を一度閉じてください：
+【今回の切り口】{chosen_style}
+
+・35〜90文字程度であっさり。
+・不満や催促は一切出さない。
+"""
+
+    task_prompt = f"""
+{step_rule}
+
+【直前の自分のメッセージ】
 「{last_bot_text}」
 
-・「みんな忙しいのかな？」「また時間あるときに話そうね」のような、控えめで優しい不在へのリアクションをひとこと送って会話をそっと締めてください。
-・催促や不満は出さず、40〜100文字程度で可愛くあっさり。
+【絶対に避けること（BOT感・テンプレ感の防止）】
+- 以下の直近の自分の発言と同じフレーズ、同じ語尾パターン、同じ気遣いの定型文（「みんな忙しいのかな？」「また時間あるときに話そうね」等）を繰り返さない。
+- 毎回「みんな」「〜かな？」で終わるような単調なリズムにしない。
+- 「返信がないから〜」「5分経ったから〜」といったメタな発言は絶対にしない。
+- あくまでスマホの向こうにいる等身大の女の子として、その場の空気でふと送ったような言い回しにする。
+
+【直近の自分の発言（重複禁止）】
+{avoid_block}
 """
 
     prompt = f"{build_system_prompt(mem, now_jst)}\n\n{task_prompt}".strip()
@@ -1297,6 +1336,7 @@ def _generate_followup_message_sync(
         contents=prompt,
         config=types.GenerateContentConfig(
             max_output_tokens=300,
+            temperature=0.95,
             response_mime_type="application/json",
         ),
         context="followup_talk",
@@ -1329,22 +1369,34 @@ async def _process_pending_followups(now_utc: datetime, now_jst: datetime) -> No
         try:
             mem = await get_room_memory(room_id)
             next_step = count + 1
+            pool = FOLLOWUP_STYLES_STEP1 if next_step == 1 else FOLLOWUP_STYLES_STEP2
+            last_style = state.get("last_style")
+            candidates = [s for s in pool if s != last_style] or pool
+            chosen_style = random.choice(candidates)
+
+            history = conversation_histories.setdefault(room_id, deque(maxlen=MAX_HISTORY))
+            recent_assistant_texts = [
+                m["content"] for m in list(history)[-15:] if m.get("role") == "assistant"
+            ]
+
             msg = await asyncio.to_thread(
                 _generate_followup_message_sync,
                 mem,
                 state.get("last_bot_text") or "",
+                recent_assistant_texts,
                 next_step,
                 now_jst,
+                chosen_style,
             )
             if not msg:
                 state["active"] = False
                 continue
 
             await line_bot_api.push_message(room_id, TextSendMessage(text=msg))
-            history = conversation_histories.setdefault(room_id, deque(maxlen=MAX_HISTORY))
             history.append({"role": "assistant", "content": msg})
             state["last_bot_at"] = now_utc
             state["last_bot_text"] = msg
+            state["last_style"] = chosen_style
             state["count"] = next_step
             if next_step >= FOLLOWUP_MAX_COUNT:
                 state["active"] = False
@@ -1452,6 +1504,7 @@ async def proactive_talk_worker() -> None:
                             pending_followups[room_id] = {
                                 "last_bot_at": now_utc,
                                 "last_bot_text": msg,
+                                "last_style": None,
                                 "count": 0,
                                 "active": True,
                             }
@@ -1494,6 +1547,7 @@ async def proactive_talk_worker() -> None:
                 pending_followups[room_id] = {
                     "last_bot_at": now_utc,
                     "last_bot_text": msg,
+                    "last_style": None,
                     "count": 0,
                     "active": (slot_type != "goodnight"),
                 }
@@ -1917,6 +1971,7 @@ async def handle_callback(request: Request):
             pending_followups[chat_id] = {
                 "last_bot_at": datetime.now(timezone.utc),
                 "last_bot_text": reply_text,
+                "last_style": None,
                 "count": 0,
                 "active": not is_going_to_sleep_reply(reply_text),
             }
