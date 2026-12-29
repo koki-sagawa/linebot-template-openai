@@ -104,10 +104,17 @@ MAX_TOPIC_SUMMARIES = 100
 SLEEP_DURATION_MINUTES = 45
 SLEEP_BREAK_STREAK = 3  # 3回以上連投が来たら起きる
 
-# 自発送信後の「5分返信なし」段階的フォローアップ設定
+# 受信後の返信ディレイ設定（秒）
+REPLY_DELAY_MIN_SECONDS = 5.0
+REPLY_DELAY_MAX_SECONDS = 20.0
+
+# 自発・通常送信後の「5分返信なし」段階的フォローアップ設定
 FOLLOWUP_DELAY_SECONDS_1 = 300   # 1回目: 送信から5分後
 FOLLOWUP_DELAY_SECONDS_2 = 420   # 2回目: 1回目から7分後
-FOLLOWUP_MAX_COUNT = 2           # 最大2回まで
+
+# (0回=返信しない, 1回まで, 2回まで) の重み付き確率
+FOLLOWUP_WEIGHTS_CHAT = (0.55, 0.30, 0.15)       # 通常会話後: 55% / 30% / 15%
+FOLLOWUP_WEIGHTS_PROACTIVE = (0.60, 0.30, 0.10)  # 定期送信後: 60% / 30% / 10%
 
 FOLLOWUP_STYLES_STEP1 = [
     "さっきの話題に、ほんの少しだけ別の角度の補足をさらっと足す",
@@ -123,8 +130,22 @@ FOLLOWUP_STYLES_STEP2 = [
     "「既読とか気にしなくて大丈夫だからね」と優しさを滲ませつつ、話題を一度そっと閉じる",
 ]
 
-# room_id -> {"last_bot_at": datetime(UTC), "last_bot_text": str, "last_style": str|None, "count": int, "active": bool}
+# room_id -> {
+#   "last_bot_at": datetime(UTC),
+#   "last_bot_text": str,
+#   "last_style": str | None,
+#   "source": "chat" | "proactive",
+#   "max_count": int,
+#   "count": int,
+#   "active": bool,
+# }
 pending_followups: dict[str, dict] = {}
+
+
+def _roll_followup_max_count(source: str) -> int:
+    weights = FOLLOWUP_WEIGHTS_PROACTIVE if source == "proactive" else FOLLOWUP_WEIGHTS_CHAT
+    return random.choices([0, 1, 2], weights=weights, k=1)[0]
+
 
 # ルーム別メモリキャッシュ（DB未接続時のフォールバック兼高速参照）
 room_memories_cache = {}
@@ -543,7 +564,7 @@ def build_system_prompt(room_memory: dict | None = None, now: datetime | None = 
             user_lines.append(
                 f"・{udata.get('call_name') or udata.get('display_name') or '不明'}(ID:{short_id}): "
                 f"氏名={udata.get('real_name') or '不明'} / 年齢={udata.get('age') or '不明'} / "
-                f"職業={udata.get('occupation') or '不明'} / 年齢/関係={udata.get('relations') or '不明'} / "
+                f"職業={udata.get('occupation') or '不明'} / 関係={udata.get('relations') or '不明'} / "
                 f"話題={udata.get('topics') or 'なし'}"
             )
 
@@ -1352,8 +1373,10 @@ async def _process_pending_followups(now_utc: datetime, now_jst: datetime) -> No
     for room_id, state in list(pending_followups.items()):
         if not state.get("active"):
             continue
+
+        max_count = int(state.get("max_count") or 0)
         count = int(state.get("count") or 0)
-        if count >= FOLLOWUP_MAX_COUNT:
+        if max_count <= 0 or count >= max_count:
             state["active"] = False
             continue
 
@@ -1398,13 +1421,18 @@ async def _process_pending_followups(now_utc: datetime, now_jst: datetime) -> No
             state["last_bot_text"] = msg
             state["last_style"] = chosen_style
             state["count"] = next_step
-            if next_step >= FOLLOWUP_MAX_COUNT:
+            if next_step >= max_count:
                 state["active"] = False
-            logger.info("Follow-up sent: room_id=%s step=%d", str(room_id)[:12], next_step)
+            logger.info(
+                "Follow-up sent: room_id=%s source=%s step=%d/%d",
+                str(room_id)[:12],
+                state.get("source", "chat"),
+                next_step,
+                max_count,
+            )
         except asyncio.CancelledError:
             raise
         except Exception:
-            # エラー時はフォローアップに含めず、待機状態を解除する
             logger.warning("Follow-up skipped due to error: room_id=%s", str(room_id)[:12], exc_info=True)
             state["active"] = False
 
@@ -1501,12 +1529,15 @@ async def proactive_talk_worker() -> None:
                             mem["last_proactive_at"] = now_jst.isoformat()
                             room_memories_cache[room_id] = mem
                             await asyncio.to_thread(_db_upsert_room_memory_sync, mem)
+                            proactive_max = _roll_followup_max_count("proactive")
                             pending_followups[room_id] = {
                                 "last_bot_at": now_utc,
                                 "last_bot_text": msg,
                                 "last_style": None,
+                                "source": "proactive",
+                                "max_count": proactive_max,
                                 "count": 0,
-                                "active": True,
+                                "active": (proactive_max > 0),
                             }
                             logger.info("Special greeting sent: room_id=%s key=%s", str(room_id)[:12], greeting_key)
                     continue
@@ -1544,12 +1575,15 @@ async def proactive_talk_worker() -> None:
                 mem["last_proactive_slot"] = current_slot
                 room_memories_cache[room_id] = mem
                 await asyncio.to_thread(_db_upsert_room_memory_sync, mem)
+                proactive_max = _roll_followup_max_count("proactive")
                 pending_followups[room_id] = {
                     "last_bot_at": now_utc,
                     "last_bot_text": msg,
                     "last_style": None,
+                    "source": "proactive",
+                    "max_count": proactive_max,
                     "count": 0,
-                    "active": (slot_type != "goodnight"),
+                    "active": (slot_type != "goodnight" and proactive_max > 0),
                 }
                 logger.info("Proactive message sent: room_id=%s slot=%s", str(room_id)[:12], current_slot)
             except asyncio.CancelledError:
@@ -1964,16 +1998,24 @@ async def handle_callback(request: Request):
             else:
                 wishlist_last_sent_turn[chat_id] = current_turn
 
+        # 受信後すぐに返さず、5〜20秒の間を空けて人間らしく送信
+        delay_sec = random.uniform(REPLY_DELAY_MIN_SECONDS, REPLY_DELAY_MAX_SECONDS)
+        logger.info("Delaying reply by %.1fs: room_id=%s", delay_sec, str(chat_id)[:12])
+        await asyncio.sleep(delay_sec)
+
         try:
             sent_quoted = await send_line_reply(event.reply_token, reply_text, quote_token, quote_reply)
             history.append({"role": "assistant", "content": reply_text})
             await record_turn_and_maybe_update_db(chat_id, user_id, display_name, reply_text, history)
+            chat_max = _roll_followup_max_count("chat")
             pending_followups[chat_id] = {
                 "last_bot_at": datetime.now(timezone.utc),
                 "last_bot_text": reply_text,
                 "last_style": None,
+                "source": "chat",
+                "max_count": chat_max,
                 "count": 0,
-                "active": not is_going_to_sleep_reply(reply_text),
+                "active": (not is_going_to_sleep_reply(reply_text) and chat_max > 0),
             }
             logger.info("Reply sent (quoted=%s)", sent_quoted)
         except Exception:
