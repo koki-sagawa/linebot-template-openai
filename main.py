@@ -2,6 +2,7 @@
 
 import os
 import sys
+import time
 import logging
 import asyncio
 import aiohttp
@@ -66,7 +67,8 @@ def get_chakkie_age(now: datetime | None = None) -> int:
 # Gemini・Supabase設定
 # =====================================
 
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 if not GEMINI_API_KEY:
@@ -97,9 +99,17 @@ processed_message_ids = deque(maxlen=500)
 MEMORY_BATCH_SIZE = 5
 MAX_TOPIC_SUMMARIES = 100
 
-# おやすみ後のレス抑止設定
+# おやすみ後のレス抑止設定（受信時のみ）
 SLEEP_DURATION_MINUTES = 45
 SLEEP_BREAK_STREAK = 3  # 3回以上連投が来たら起きる
+
+# 自発送信後の「5分返信なし」段階的フォローアップ設定
+FOLLOWUP_DELAY_SECONDS_1 = 300   # 1回目: 送信から5分後
+FOLLOWUP_DELAY_SECONDS_2 = 420   # 2回目: 1回目から7分後
+FOLLOWUP_MAX_COUNT = 2           # 最大2回まで
+
+# room_id -> {"last_bot_at": datetime(UTC), "last_bot_text": str, "count": int, "active": bool}
+pending_followups: dict[str, dict] = {}
 
 # ルーム別メモリキャッシュ（DB未接続時のフォールバック兼高速参照）
 room_memories_cache = {}
@@ -154,6 +164,8 @@ chat_turn_counter = {}
 # =====================================
 
 RETRY_DELAYS = [2, 5, 10]
+PROACTIVE_MAX_RETRIES = 5
+PROACTIVE_RETRY_DELAYS = [2, 4, 8, 12, 15]
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
@@ -207,6 +219,104 @@ def _parse_gemini_json(response, context: str = "gemini") -> dict:
         raise ValueError(f"Expected JSON object ({context}), got {type(parsed).__name__}")
 
     return parsed
+
+
+def _extract_error_status_code(exc: Exception) -> int | None:
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if val is not None:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                pass
+    msg = str(exc)
+    m = re.search(r"\b(429|500|502|503|504)\b", msg)
+    return int(m.group(1)) if m else None
+
+
+def is_retryable_error(exc: Exception) -> bool:
+    if isinstance(exc, asyncio.CancelledError):
+        return False
+    code = _extract_error_status_code(exc)
+    if code in RETRYABLE_STATUS_CODES:
+        return True
+    return isinstance(
+        exc,
+        (
+            asyncio.TimeoutError,
+            TimeoutError,
+            ConnectionError,
+            aiohttp.ClientError,
+        ),
+    )
+
+
+def _generate_content_sync(
+    contents,
+    config: types.GenerateContentConfig,
+    context: str = "gemini",
+    max_retries_per_model: int = 2,
+):
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    models = [GEMINI_MODEL]
+    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+        models.append(GEMINI_FALLBACK_MODEL)
+
+    last_exc: Exception | None = None
+    for model_idx, model_name in enumerate(models):
+        for attempt in range(max_retries_per_model + 1):
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if not is_retryable_error(exc):
+                    raise
+                if attempt < max_retries_per_model:
+                    delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+                    logger.warning(
+                        "Gemini %s failed on %s (attempt %d/%d), retrying in %ss: %s",
+                        context,
+                        model_name,
+                        attempt + 1,
+                        max_retries_per_model + 1,
+                        delay,
+                        exc,
+                    )
+                    time.sleep(delay)
+                else:
+                    logger.warning(
+                        "Gemini %s exhausted retries on %s: %s",
+                        context,
+                        model_name,
+                        exc,
+                    )
+        if model_idx + 1 < len(models):
+            logger.info("Falling back Gemini %s model: %s -> %s", context, model_name, models[model_idx + 1])
+
+    assert last_exc is not None
+    raise last_exc
+
+
+# =====================================
+# ネット検索が必要そうな質問か判定
+# =====================================
+
+SEARCH_TRIGGER_PATTERNS = [
+    r"検索", r"調べて", r"ググって", r"最新", r"ニュース", r"今日", r"明日", r"今",
+    r"天気", r"気温", r"予報", r"雨", r"台風",
+    r"何時", r"いつ", r"どこ", r"場所", r"営業時間", r"定休日", r"アクセス", r"値段", r"料金", r"価格", r"相場",
+    r"試合", r"結果", r"スコア", r"順位", r"ランキング", r"トレンド", r"流行",
+    r"発売", r"上映", r"イベント", r"ライブ", r"フェス",
+    r"誰", r"何年", r"とは", r"ってなに", r"って何", r"教えて", r"知ってる",
+]
+
+
+def needs_web_search(user_text: str) -> bool:
+    return any(re.search(pat, user_text) for pat in SEARCH_TRIGGER_PATTERNS)
 
 
 # =====================================
@@ -280,7 +390,7 @@ LINEグループや個別トークに参加しており、友人のような距�
 【1. 自分に向けられた発言か判断する】
 ━━━━━━━━━━━━━━━━━━
 
-・自分への質問や相談には自然に答える。
+・自分への質問や相談には自然に答える。必要ならネット検索の結果も活用して柔軟に答える。
 ・メンバー同士の会話にはむやみに割り込まない。
 ・誰に向けた発言か分からない場合は無理に返信しない。
 ・明示的に「チャッキー」「ちゃーちゃん」「ちゃっきー」「リボロク」「りぼろく」や登録済みの自分の呼び名で呼ばれた場合も、**文脈上「今は返さないほうがいい」と判断したら "should_reply": false にしてよい。**
@@ -771,7 +881,6 @@ async def apply_immediate_memory_requests(
 # =====================================
 
 def _execute_master_command_sync(room_memory: dict, command_text: str) -> dict:
-    client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = f"""
 あなたはマスター（koki）の絶対命令に忠実に従う「従順な僕」です。
 普段のアイドル口調・反論・受け流しは完全に捨て、かしこまった従順な敬語（例：「かしこまりました、マスター。…」）で、指示された修正・削除・登録に徹してください。
@@ -818,13 +927,13 @@ def _execute_master_command_sync(room_memory: dict, command_text: str) -> dict:
 - JSON以外は出力しないこと。
 """.strip()
 
-    res = client.models.generate_content(
-        model=GEMINI_MODEL,
+    res = _generate_content_sync(
         contents=prompt,
         config=types.GenerateContentConfig(
             max_output_tokens=1000,
             response_mime_type="application/json",
         ),
+        context="master_command",
     )
     return _parse_gemini_json(res, context="master_command")
 
@@ -887,7 +996,6 @@ def _apply_master_patch(mem: dict, patch: dict) -> None:
 
 
 def _extract_room_memory_update_sync(room_memory: dict, recent_dialogue: list[str]) -> dict:
-    client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = f"""
 以下のルームの既存記憶と直近会話をもとに、DBへ保存する更新情報をJSONで返してください。
 重複する話題概要は統合・削除し、最新100件以内に収めてください。
@@ -924,13 +1032,13 @@ def _extract_room_memory_update_sync(room_memory: dict, recent_dialogue: list[st
 }}
 """.strip()
 
-    res = client.models.generate_content(
-        model=GEMINI_MODEL,
+    res = _generate_content_sync(
         contents=prompt,
         config=types.GenerateContentConfig(
             max_output_tokens=1000,
             response_mime_type="application/json",
         ),
+        context="memory_batch",
     )
     return _parse_gemini_json(res, context="memory_batch")
 
@@ -1001,11 +1109,30 @@ async def record_turn_and_maybe_update_db(
 
 
 # =====================================
-# 年末年始挨拶・旬のニュース・固定3枠の自発発話
+# 年末年始挨拶・旬のニュース・固定6枠の自発発話
 # =====================================
 
+def _validate_http_url(url: str) -> str | None:
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip().strip('"').strip("'")
+    if cleaned.startswith(("https://", "http://")):
+        return cleaned
+    return None
+
+
 def _fetch_latest_news_sync(limit: int = 5) -> list[str]:
-    url = "[https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja](https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja)"
+    raw_url = "[https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja](https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja)"
+    url = _validate_http_url(raw_url)
+    if not url:
+        logger.warning("Invalid RSS URL skipped: %r", raw_url)
+        return []
+
+    for env_key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env_val = os.getenv(env_key)
+        if env_val and ("[" in env_val or "]" in env_val):
+            logger.warning("Suspicious proxy env %s=%r detected", env_key, env_val)
+
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=8) as resp:
@@ -1018,7 +1145,7 @@ def _fetch_latest_news_sync(limit: int = 5) -> list[str]:
                 titles.append(title.strip())
         return titles
     except Exception:
-        logger.warning("Failed to fetch RSS news", exc_info=True)
+        logger.warning("Failed to fetch RSS news (url=%s)", url, exc_info=True)
         return []
 
 
@@ -1030,16 +1157,32 @@ def _get_special_greeting_event(now_jst: datetime) -> tuple[str, str] | None:
     return None
 
 
-def _get_current_proactive_slot(now_jst: datetime) -> str | None:
+def _get_current_proactive_slot(now_jst: datetime) -> tuple[str, str] | None:
+    """
+    自発発話の時間枠（JST）:
+    - 7:00-8:00   (morning: おはようのあいさつ)
+    - 9:00-10:00  (normal)
+    - 12:00-13:00 (normal)
+    - 15:00-16:00 (normal)
+    - 18:00-20:00 (normal)
+    - 22:00-23:00 (goodnight: おやすみのメッセージ)
+    戻り値: (slot_key, slot_type)
+    """
     date_str = now_jst.strftime("%Y-%m-%d")
-    hm = now_jst.hour * 60 + now_jst.minute
+    h = now_jst.hour
 
-    if 8 * 60 <= hm < 9 * 60:
-        return f"{date_str}_morning"
-    if 12 * 60 <= hm < 12 * 60 + 30:
-        return f"{date_str}_noon"
-    if 18 * 60 <= hm < 18 * 60 + 30:
-        return f"{date_str}_evening"
+    if 7 <= h < 8:
+        return f"{date_str}_07_08_morning", "morning"
+    if 9 <= h < 10:
+        return f"{date_str}_09_10", "normal"
+    if 12 <= h < 13:
+        return f"{date_str}_12_13", "normal"
+    if 15 <= h < 16:
+        return f"{date_str}_15_16", "normal"
+    if 18 <= h < 20:
+        return f"{date_str}_18_20", "normal"
+    if 22 <= h < 23:
+        return f"{date_str}_22_23_goodnight", "goodnight"
     return None
 
 
@@ -1060,57 +1203,226 @@ def _generate_proactive_message_sync(
     news_titles: list[str],
     now_jst: datetime,
     special_instruction: str | None = None,
+    slot_type: str = "normal",
 ) -> str:
-    client = genai.Client(api_key=GEMINI_API_KEY)
     topics = [t.get("summary", "") for t in (mem.get("topic_summaries") or [])[-15:] if isinstance(t, dict)]
 
     if special_instruction:
         task_prompt = f"""
 あなたは今、ルームのメンバー全員に向けて以下の特別な挨拶を送ります：
 ・{special_instruction}
-・北九州での日常や19歳らしい自然な言葉で、あたたかく150〜250文字程度で。
+・北九州での日常や等身大の自然な言葉で、ルームのみんなに軽く会話を振る感じで150〜250文字程度で。
+"""
+    elif slot_type == "morning":
+        task_prompt = f"""
+あなたは今、朝（7:00〜8:00）のおはようのあいさつをルームに送ります。
+- 「おはよう！」のあいさつを明るく自然に伝える。
+- 今日の予定や朝ごはん、天気・季節感、ルームでの最近の話題などを軽く絡めて、メンバーに「みんなは今日どんな感じ？」のように会話を振る。
+- 100〜220文字程度で自然に。
+
+過去の話題:
+{chr(10).join(topics) if topics else "なし"}
+
+ネットの話題・旬のニュース見出し:
+{chr(10).join(news_titles) if news_titles else "取得なし"}
+"""
+    elif slot_type == "goodnight":
+        task_prompt = f"""
+あなたは今、夜（22:00〜23:00）のおやすみのメッセージを送ります。
+- 今日1日のお疲れさまや、ルームでの話題・今日の自分のこと（チャッキーの日常やレッスンなど）を軽く添えつつ、あたたかく「おやすみ」を伝える。
+- 100〜200文字程度で自然に。
+
+過去の話題:
+{chr(10).join(topics) if topics else "なし"}
 """
     else:
         task_prompt = f"""
 あなたは今、ルームに自発的に話題を振ります。
-- 過去の話題で補足・掘り下げできるものがあれば、それを優先して自然に話しかける。
-- 該当する過去話題がなければ、以下の旬のニュース見出しから1つ選んで、感想や質問を交えて話題を振る。
+以下の3つの中から一番自然で盛り上がりそうなものを1つ模索して選んでください：
+1. ルームでの過去の話題の補足や掘り下げ
+2. ネットでの話題・旬のニュース見出しへの感想や問いかけ
+3. チャッキー自身のこと（北九州での日常・純喫茶・ダンスやレッスン・季節感など）
+
+- 一方的な独り言で終わらせず、ルームのメンバーに「みんなはどう思う？」「〇〇はどうしてる？」と自然に会話を振る形にする。
 - 押し付けがましくせず、100〜250文字程度で自然に。
 
 過去の話題:
 {chr(10).join(topics) if topics else "なし"}
 
-旬のニュース見出し:
+ネットの話題・旬のニュース見出し:
 {chr(10).join(news_titles) if news_titles else "取得なし"}
 """
 
     prompt = f"{build_system_prompt(mem, now_jst)}\n\n{task_prompt}".strip()
 
-    res = client.models.generate_content(
-        model=GEMINI_MODEL,
+    res = _generate_content_sync(
         contents=prompt,
         config=types.GenerateContentConfig(
             max_output_tokens=500,
             response_mime_type="application/json",
         ),
+        context="proactive_talk",
     )
     data = _parse_gemini_json(res, context="proactive_talk")
     return sanitize_reply_text(str(data.get("reply") or ""))
 
 
+def _generate_followup_message_sync(
+    mem: dict,
+    last_bot_text: str,
+    followup_step: int,
+    now_jst: datetime,
+) -> str:
+    if followup_step == 1:
+        task_prompt = f"""
+あなたはさっきルームに次のメッセージを送りましたが、5分ほど返信がありません。
+直前の自分のメッセージ：
+「{last_bot_text}」
+
+・しつこくならない程度に、さっきの話題の軽い補足や別の切り口のひとことを1つだけ添えてください。
+・プレッシャーをかけず、50〜120文字程度でさらっと自然に。
+"""
+    else:
+        task_prompt = f"""
+あなたはさっきから2回ほどルームに声をかけましたが、まだ返信がありません。
+直前の自分のメッセージ：
+「{last_bot_text}」
+
+・「みんな忙しいのかな？」「また時間あるときに話そうね」のような、控えめで優しい不在へのリアクションをひとこと送って会話をそっと締めてください。
+・催促や不満は出さず、40〜100文字程度で可愛くあっさり。
+"""
+
+    prompt = f"{build_system_prompt(mem, now_jst)}\n\n{task_prompt}".strip()
+    res = _generate_content_sync(
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            max_output_tokens=300,
+            response_mime_type="application/json",
+        ),
+        context="followup_talk",
+    )
+    data = _parse_gemini_json(res, context="followup_talk")
+    return sanitize_reply_text(str(data.get("reply") or ""))
+
+
+async def _process_pending_followups(now_utc: datetime, now_jst: datetime) -> None:
+    if not line_bot_api:
+        return
+
+    for room_id, state in list(pending_followups.items()):
+        if not state.get("active"):
+            continue
+        count = int(state.get("count") or 0)
+        if count >= FOLLOWUP_MAX_COUNT:
+            state["active"] = False
+            continue
+
+        last_bot_at: datetime | None = state.get("last_bot_at")
+        if not last_bot_at:
+            state["active"] = False
+            continue
+
+        required_wait = FOLLOWUP_DELAY_SECONDS_1 if count == 0 else FOLLOWUP_DELAY_SECONDS_2
+        if (now_utc - last_bot_at).total_seconds() < required_wait:
+            continue
+
+        try:
+            mem = await get_room_memory(room_id)
+            next_step = count + 1
+            msg = await asyncio.to_thread(
+                _generate_followup_message_sync,
+                mem,
+                state.get("last_bot_text") or "",
+                next_step,
+                now_jst,
+            )
+            if not msg:
+                state["active"] = False
+                continue
+
+            await line_bot_api.push_message(room_id, TextSendMessage(text=msg))
+            history = conversation_histories.setdefault(room_id, deque(maxlen=MAX_HISTORY))
+            history.append({"role": "assistant", "content": msg})
+            state["last_bot_at"] = now_utc
+            state["last_bot_text"] = msg
+            state["count"] = next_step
+            if next_step >= FOLLOWUP_MAX_COUNT:
+                state["active"] = False
+            logger.info("Follow-up sent: room_id=%s step=%d", str(room_id)[:12], next_step)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # エラー時はフォローアップに含めず、待機状態を解除する
+            logger.warning("Follow-up skipped due to error: room_id=%s", str(room_id)[:12], exc_info=True)
+            state["active"] = False
+
+
+async def _send_proactive_with_retry(
+    room_id: str,
+    mem: dict,
+    news_titles: list[str],
+    now_jst: datetime,
+    special_instruction: str | None = None,
+    slot_type: str = "normal",
+) -> str | None:
+    """エラーがあったら最大5回リトライして自発メッセージを生成・送信"""
+    last_exc: Exception | None = None
+    for attempt in range(PROACTIVE_MAX_RETRIES + 1):
+        try:
+            msg = await asyncio.to_thread(
+                _generate_proactive_message_sync,
+                mem,
+                news_titles,
+                now_jst,
+                special_instruction,
+                slot_type,
+            )
+            if not msg:
+                raise ValueError("Generated proactive message is empty")
+            await line_bot_api.push_message(room_id, TextSendMessage(text=msg))
+            return msg
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= PROACTIVE_MAX_RETRIES:
+                break
+            delay = PROACTIVE_RETRY_DELAYS[min(attempt, len(PROACTIVE_RETRY_DELAYS) - 1)]
+            logger.warning(
+                "Proactive send failed for room_id=%s (attempt %d/%d), retrying in %ss: %s",
+                str(room_id)[:12],
+                attempt + 1,
+                PROACTIVE_MAX_RETRIES + 1,
+                delay,
+                exc,
+            )
+            await asyncio.sleep(delay)
+
+    logger.error(
+        "Proactive send gave up after %d retries for room_id=%s: %s",
+        PROACTIVE_MAX_RETRIES,
+        str(room_id)[:12],
+        last_exc,
+    )
+    return None
+
+
 async def proactive_talk_worker() -> None:
     while True:
-        await asyncio.sleep(300)
+        await asyncio.sleep(60)
         if not line_bot_api:
             continue
 
         now_utc = datetime.now(timezone.utc)
         now_jst = now_utc.astimezone(JST)
 
-        special_event = _get_special_greeting_event(now_jst)
-        current_slot = _get_current_proactive_slot(now_jst)
+        # 送信後5分返信なしの段階的フォローアップ処理（エラー時は中止）
+        await _process_pending_followups(now_utc, now_jst)
 
-        if not special_event and not current_slot:
+        special_event = _get_special_greeting_event(now_jst)
+        slot_info = _get_current_proactive_slot(now_jst)
+
+        if not special_event and not slot_info:
             continue
 
         db_room_ids = await asyncio.to_thread(_db_list_room_ids_sync)
@@ -1123,45 +1435,68 @@ async def proactive_talk_worker() -> None:
                 mem = await get_room_memory(room_id)
                 greetings = mem.setdefault("last_greetings", {})
 
+                # 季節ごとのイベント（年末年始など）は条件を変えず既存ロジックで送信
                 if special_event:
                     greeting_key, greeting_desc = special_event
                     if not greetings.get(greeting_key):
-                        msg = await asyncio.to_thread(_generate_proactive_message_sync, mem, [], now_jst, greeting_desc)
+                        msg = await _send_proactive_with_retry(
+                            room_id, mem, [], now_jst, special_instruction=greeting_desc, slot_type="special"
+                        )
                         if msg:
-                            await line_bot_api.push_message(room_id, TextSendMessage(text=msg))
                             history = conversation_histories.setdefault(room_id, deque(maxlen=MAX_HISTORY))
                             history.append({"role": "assistant", "content": msg})
                             greetings[greeting_key] = now_jst.isoformat()
                             mem["last_proactive_at"] = now_jst.isoformat()
                             room_memories_cache[room_id] = mem
                             await asyncio.to_thread(_db_upsert_room_memory_sync, mem)
+                            pending_followups[room_id] = {
+                                "last_bot_at": now_utc,
+                                "last_bot_text": msg,
+                                "count": 0,
+                                "active": True,
+                            }
                             logger.info("Special greeting sent: room_id=%s key=%s", str(room_id)[:12], greeting_key)
                     continue
 
-                if not current_slot or mem.get("last_proactive_slot") == current_slot:
+                if not slot_info:
                     continue
+                current_slot, slot_type = slot_info
+
+                # 各時間枠にはそれぞれのルームで1回のみ
+                if mem.get("last_proactive_slot") == current_slot:
+                    continue
+
+                # 送信条件: ルームに koki がいること
                 if not _has_koki_in_room(mem):
                     continue
 
+                # 送信条件: 24時間以内にやり取りした履歴があること
                 last_msg_str = mem.get("last_user_message_at")
                 if not last_msg_str:
                     continue
-                last_msg_dt = datetime.fromisoformat(last_msg_str.replace("Z", "+00:00"))
+                last_msg_dt = datetime.fromisoformat(str(last_msg_str).replace("Z", "+00:00"))
                 if (now_utc - last_msg_dt) >= timedelta(hours=24):
                     continue
 
-                news_titles = await asyncio.to_thread(_fetch_latest_news_sync, 5)
-                msg = await asyncio.to_thread(_generate_proactive_message_sync, mem, news_titles, now_jst, None)
+                news_titles = [] if slot_type == "goodnight" else await asyncio.to_thread(_fetch_latest_news_sync, 5)
+                msg = await _send_proactive_with_retry(
+                    room_id, mem, news_titles, now_jst, special_instruction=None, slot_type=slot_type
+                )
                 if not msg:
                     continue
 
-                await line_bot_api.push_message(room_id, TextSendMessage(text=msg))
                 history = conversation_histories.setdefault(room_id, deque(maxlen=MAX_HISTORY))
                 history.append({"role": "assistant", "content": msg})
                 mem["last_proactive_at"] = now_jst.isoformat()
                 mem["last_proactive_slot"] = current_slot
                 room_memories_cache[room_id] = mem
                 await asyncio.to_thread(_db_upsert_room_memory_sync, mem)
+                pending_followups[room_id] = {
+                    "last_bot_at": now_utc,
+                    "last_bot_text": msg,
+                    "count": 0,
+                    "active": (slot_type != "goodnight"),
+                }
                 logger.info("Proactive message sent: room_id=%s slot=%s", str(room_id)[:12], current_slot)
             except asyncio.CancelledError:
                 raise
@@ -1204,7 +1539,7 @@ def is_reply_candidate(user_text, history, room_memory=None):
         r"いいと思う", r"かな？", r"誰か", r"何か", r"おすすめ", r"相談",
         r"聞きたい", r"意見", r"さっきの", r"この前の", r"ところで", r"ちなみに",
         r"どういうこと", r"どういう意味", r"これって", r"それって", r"呼んで", r"名前",
-        r"覚えて", r"メモ", r"忘れないで",
+        r"覚えて", r"メモ", r"忘れないで", r"調べて", r"検索", r"ニュース", r"天気",
     ]
     if any(re.search(p, user_text) for p in candidate_patterns):
         return True
@@ -1255,24 +1590,63 @@ def convert_conversation(conversation):
 
 
 # =====================================
-# Gemini API呼び出し＆リトライ
+# Gemini API呼び出し＆リトライ（ネット検索対応）
 # =====================================
 
-def call_gemini_chat_api(conversation, room_memory, sleep_note=""):
-    client = genai.Client(api_key=GEMINI_API_KEY)
+def call_gemini_chat_api(conversation, room_memory, sleep_note="", user_text=""):
     gemini_contents = convert_conversation(conversation)
     if not gemini_contents:
         return {"should_reply": False, "quote_reply": False, "reply": ""}
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
+    system_instruction = build_system_prompt(room_memory, sleep_note=sleep_note)
+    use_search = needs_web_search(user_text or "")
+
+    if use_search:
+        try:
+            search_instruction = (
+                system_instruction
+                + "\n\n【重要】最新情報や調べ物が必要な場合は Google 検索の結果を参考にして、"
+                "自然なチャッキーの口調で分かりやすく答えてください。"
+            )
+            search_response = _generate_content_sync(
+                contents=gemini_contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=search_instruction,
+                    max_output_tokens=800,
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                ),
+                context="chat_reply_search",
+            )
+            raw_text = _strip_code_fences(getattr(search_response, "text", None) or "")
+            if raw_text:
+                if raw_text.startswith("{"):
+                    try:
+                        parsed = json.loads(raw_text)
+                        if isinstance(parsed, dict):
+                            return {
+                                "should_reply": bool(parsed.get("should_reply", True)),
+                                "quote_reply": bool(parsed.get("quote_reply", False)),
+                                "reply": sanitize_reply_text(str(parsed.get("reply") or "")),
+                            }
+                    except json.JSONDecodeError:
+                        pass
+                return {
+                    "should_reply": True,
+                    "quote_reply": False,
+                    "reply": sanitize_reply_text(raw_text),
+                }
+        except Exception:
+            logger.warning("Google Search grounded generation failed; falling back to JSON mode", exc_info=True)
+
+    response = _generate_content_sync(
         contents=gemini_contents,
         config=types.GenerateContentConfig(
-            system_instruction=build_system_prompt(room_memory, sleep_note=sleep_note),
+            system_instruction=system_instruction,
             max_output_tokens=800,
             response_mime_type="application/json",
             response_schema=ChatReplyPayload,
         ),
+        context="chat_reply",
     )
 
     try:
@@ -1293,31 +1667,12 @@ def call_gemini_chat_api(conversation, room_memory, sleep_note=""):
         }
 
 
-def is_retryable_error(exc):
-    if isinstance(exc, asyncio.CancelledError):
-        return False
-    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    try:
-        code = int(code)
-    except (TypeError, ValueError):
-        code = None
-    if code in RETRYABLE_STATUS_CODES:
-        return True
-    return isinstance(
-        exc,
-        (
-            asyncio.TimeoutError,
-            TimeoutError,
-            ConnectionError,
-            aiohttp.ClientError,
-        ),
-    )
-
-
-async def call_gemini_with_retry(conversation, room_memory, sleep_note=""):
+async def call_gemini_with_retry(conversation, room_memory, sleep_note="", user_text=""):
     for attempt in range(len(RETRY_DELAYS) + 1):
         try:
-            return await asyncio.to_thread(call_gemini_chat_api, conversation, room_memory, sleep_note)
+            return await asyncio.to_thread(
+                call_gemini_chat_api, conversation, room_memory, sleep_note, user_text
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1446,6 +1801,9 @@ async def handle_callback(request: Request):
         if not chat_id:
             continue
 
+        # ユーザー発話があったら未返信フォローアップ待機を解除
+        pending_followups.pop(chat_id, None)
+
         history = conversation_histories.setdefault(chat_id, deque(maxlen=MAX_HISTORY))
         room_memory = await get_room_memory(chat_id)
 
@@ -1497,7 +1855,7 @@ async def handle_callback(request: Request):
             room_memory = await get_room_memory(chat_id)
 
         # ---------------------------------
-        # スリープ中（「もう寝る」「おやすみ」直後）の判定と連投解除
+        # スリープ中（「もう寝る」「おやすみ」直後）の判定と連投解除（受信時のみ）
         # ---------------------------------
         now_utc = datetime.now(timezone.utc)
         sleep_until_str = room_memory.get("sleep_until")
@@ -1529,7 +1887,9 @@ async def handle_callback(request: Request):
             continue
 
         try:
-            result = await call_gemini_with_retry(list(history), room_memory, sleep_note=sleep_note)
+            result = await call_gemini_with_retry(
+                list(history), room_memory, sleep_note=sleep_note, user_text=user_text
+            )
             if not result["should_reply"]:
                 logger.info("Chakkie decided not to reply: room_id=%s", str(chat_id)[:12])
                 continue
@@ -1554,6 +1914,12 @@ async def handle_callback(request: Request):
             sent_quoted = await send_line_reply(event.reply_token, reply_text, quote_token, quote_reply)
             history.append({"role": "assistant", "content": reply_text})
             await record_turn_and_maybe_update_db(chat_id, user_id, display_name, reply_text, history)
+            pending_followups[chat_id] = {
+                "last_bot_at": datetime.now(timezone.utc),
+                "last_bot_text": reply_text,
+                "count": 0,
+                "active": not is_going_to_sleep_reply(reply_text),
+            }
             logger.info("Reply sent (quoted=%s)", sent_quoted)
         except Exception:
             logger.exception("LINE reply failed")
