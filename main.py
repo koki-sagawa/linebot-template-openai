@@ -75,7 +75,7 @@ def get_chakkie_age(now: datetime | None = None) -> int:
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
-GEMINI_SEARCH_MODEL = os.getenv("GEMINI_SEARCH_MODEL", "")
+GEMINI_SEARCH_MODEL = os.getenv("GEMINI_SEARCH_MODEL", "gemini-2.5-flash")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 if not GEMINI_API_KEY:
@@ -209,7 +209,7 @@ RETRY_DELAYS = [2, 5, 10]
 PROACTIVE_MAX_RETRIES = 5
 PROACTIVE_RETRY_DELAYS = [2, 4, 8, 12, 15]
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-SEARCH_QUOTA_COOLDOWN_SECONDS = 600
+SEARCH_QUOTA_COOLDOWN_SECONDS = 60
 search_quota_cooldown_until = 0.0
 
 
@@ -1905,16 +1905,16 @@ def call_gemini_chat_api(conversation, room_memory, sleep_note="", user_text="",
                 if _is_quota_exhausted_error(exc):
                     search_quota_cooldown_until = time.monotonic() + SEARCH_QUOTA_COOLDOWN_SECONDS
                     logger.warning(
-                        "Google Search quota exhausted (429); cooling down search for %ds and falling back to JSON mode",
+                        "Google Search quota exhausted (429) on %s; cooling down search for %ds",
+                        GEMINI_SEARCH_MODEL or GEMINI_MODEL,
                         SEARCH_QUOTA_COOLDOWN_SECONDS,
                     )
                 else:
                     logger.warning("Google Search grounded generation failed; falling back to JSON mode", exc_info=True)
                 search_note = (
                     "\n\n【検索ステータス: unavailable】\n"
-                    "・現在Google検索によるリアルタイム確認ができませんでした。"
-                    "最新の天気・ニュース・価格・営業時間などは断定せず、"
-                    "「いまうまく調べられなかったから、またあとで確認してね」のように自然に伝えてください。"
+                    "・リアルタイム検索が一時的に制限されています。一般論や季節感・北九州の空気感も交えつつ、"
+                    "「リアルタイムの天気は今うまく取れなかったけど〜」と不自然に謝りすぎず自然に答えてください。"
                 )
         else:
             search_note = (
