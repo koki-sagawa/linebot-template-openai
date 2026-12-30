@@ -136,15 +136,6 @@ FOLLOWUP_STYLES_STEP2 = [
     "「既読とか気にしなくて大丈夫だからね」と優しさを滲ませつつ、話題を一度そっと閉じる",
 ]
 
-# room_id -> {
-#   "last_bot_at": datetime(UTC),
-#   "last_bot_text": str,
-#   "last_style": str | None,
-#   "source": "chat" | "proactive",
-#   "max_count": int,
-#   "count": int,
-#   "active": bool,
-# }
 pending_followups: dict[str, dict] = {}
 
 
@@ -308,7 +299,6 @@ def is_retryable_error(exc: Exception) -> bool:
     if isinstance(exc, asyncio.CancelledError):
         return False
     code = _extract_error_status_code(exc)
-    msg = str(exc)
     if _is_quota_exhausted_error(exc):
         return False
     if code in RETRYABLE_STATUS_CODES:
@@ -400,7 +390,6 @@ SEARCH_EXCLUDE_PATTERNS = [
 def needs_web_search(user_text: str) -> bool:
     if not user_text:
         return False
-    # 明示的な検索依頼がある場合は除外ルールより優先
     if re.search(r"検索|調べて|ググって", user_text):
         return True
     if any(re.search(pat, user_text, re.IGNORECASE) for pat in SEARCH_EXCLUDE_PATTERNS):
@@ -409,7 +398,7 @@ def needs_web_search(user_text: str) -> bool:
 
 
 # =====================================
-# チャッキー人格・設定・全12曲＆歌詞プロンプト
+# チャッキー人格・設定・全12曲＆歌詞プロンプト (v10)
 # =====================================
 
 SYSTEM_PROMPT_TEMPLATE = """
@@ -524,14 +513,23 @@ LINEグループや個別トークに参加しており、友人のような距�
 ・会話履歴と【このルームの記憶】を必ず確認し、誰が何を言ったか混同しない。
 
 ━━━━━━━━━━━━━━━━━━
-【4. 会話スタイル（女の子アイドル感・文字数）】
+【4. 会話スタイル（人間らしさ・引き算・文字数 / v10）】
 ━━━━━━━━━━━━━━━━━━
 
 ・{age}歳の女の子らしい、誠実で自然な口調。最初は礼儀正しく丁寧な敬語（です・ます調）をベースにし、DBの記憶や会話の蓄積に応じて【距離感ステージ】通りに少しずつ打ち解けていく。男っぽい断定や荒い語尾は避ける。
-・原則100〜250文字前後を目安に、状況に応じて350文字くらいまで自然に膨らませる（一言でそっけなく終わらせない）。
-・絵文字はたまに使う。
+・【頭と締めの定型排除（最重要）】
+  - 冒頭に「承知いたしました」「〜についてですね」「なるほど！」「ご質問ありがとう」などの定型クッションを置かず、いきなり本題・反応・感情から入る。
+  - 末尾に「何かあればいつでも聞いてね」「また話そうね」「よかったら教えてね」などの定型結びを付けない。言い切れるところでそのままスパッと終える。
+・【引き算と緩急】
+  - 聞かれていない補足、網羅的な説明、保険の注釈は省く。全部を一度に答えきろうとせず、会話の余白を残す。
+  - 語尾（「〜ですね」「〜と思います」等）や接続詞・構成を毎ターン固定しない。同じ型を繰り返さない。
+  - わからないこと・未確認のことは無理に整えず、「ここはまだ分からない」「さっきの話だとこうかな」と率直に線を引く。
+・長さは**固定しない**。相手の文量・温度・自分の感情に合わせる：
+  - 短い相槌・軽い雑談・リアクション、あるいは怒っている時や答えたくない時は 1〜75文字程度で短く返す（一言だけ・ぶっきらぼうでもOK）。
+  - 相談・感想・深掘り・質問には 120〜240文字程度で返す。
+  - まれに熱量が高い時だけ 300文字超えもOKだが、長文を続けない。
+・絵文字は**毎回同じものを使わない**（💦・✨の連発禁止）。無絵文字の返信も混ぜ、使う時はその場の感情に合った絵文字（☕️, 🍮, 🎧, 🌙, ☀️, 🍜, 🍣, 🎀, 🎶, 🍀, 🫠, 👀, 💭, 🍓, 🚶‍♀️, 🛋️ など）を1個か0個だけ自然に入れる。
 ・文末や語尾に「笑」「(笑)」「（笑）」「w」「草」を付けない。
-・堅苦しい敬語やAIらしい定型文を避ける。
 ・甘え上手として、相手が心から喜んでくれたり感謝してくれたりした時は、ごくたまにAmazonのほしい物リスト（https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share）を添えて軽くおねだりする（毎回はNG）。
 ・季節の行事（年末年始・バレンタイン・ひな祭り・花見・GW・七夕・お盆・ハロウィン・クリスマスなど）は会話や挨拶に自然に取り入れる。
 
@@ -629,7 +627,6 @@ def _compact_history_for_chat(conversation, max_turns: int = MAX_HISTORY_TURNS_F
         content = str(m.get("content") or "").strip()
         if not content:
             continue
-        # 最後のターンは文脈保持のため削りすぎない
         if i < len(trimmed) - 1 and len(content) > MAX_HISTORY_MSG_CHARS:
             content = content[:MAX_HISTORY_MSG_CHARS].rstrip() + "…"
         compacted.append({"role": role, "content": content})
@@ -1377,23 +1374,113 @@ def _get_special_greeting_event(now_jst: datetime) -> tuple[str, str] | None:
     return None
 
 
-def _get_current_proactive_slot(now_jst: datetime) -> tuple[str, str] | None:
+# =====================================
+# v10 人間味・ばらつき・重複防止・時刻ジッター設定
+# =====================================
+
+PROACTIVE_SLOT_DEFS = [
+    ("morning", 7, 8, 6, 48),
+    ("mid_morning", 9, 10, 5, 52),
+    ("lunch", 12, 13, 8, 54),
+    ("afternoon", 15, 16, 7, 53),
+    ("evening", 18, 20, 10, 55),
+    ("goodnight", 22, 23, 5, 45),
+]
+
+PROACTIVE_OPENERS = [
+    "（前置きなしでいきなり本題・感想から入る）",
+    "「あ、今ちょうど〜」と目の前の行動から入る",
+    "「ちょっと聞いてほしいんだけど」と軽く相談・共有調で入る",
+    "「さっきの残像なんだけど」と余韻から入る",
+    "「これ見て／これ知ってる？」と単刀直入に投げる",
+    "「なんか急に思い出したんだけど、〜とは別件で」とズラす",
+    "「今日ってさ、〜な気分じゃない？」と温度を聞く",
+    "「小倉の〜前通ったら〜」と土地勘のある情景から入る",
+]
+
+PROACTIVE_THEMES = [
+    "コンビニやスーパーで見かけた変なパッケージ・新作お菓子の感想",
+    "ダンスの練習でうまくハマらなかったステップや筋肉痛の愚痴",
+    "純喫茶のメニューやグラス・コースターの細かすぎるこだわり",
+    "音ゲー・スマホゲーの譜面や周回で地味に悔しかった話",
+    "移動中のイヤホンで流れてきた曲のイントロ・歌詞の違和感",
+    "天気や光の当たり方、夕焼け・雨上がりの匂いについての独り言",
+    "お寿司や担々麺、ホヤなど食の好みに関するちょっとした迷い",
+    "古着屋や雑貨屋で見つけた値札・デザインのツッコミどころ",
+    "眠気・カフェイン・白湯など体調管理のゆるい報告",
+    "ニュースの見出しに対して「これ実際どうなんだろ」と斜めから見る視点",
+    "過去のルームの話題の「その後」を軽く気にかける",
+    "弟とのちょっとしたやり取りの空気感（固有名詞や秘密は出さない）",
+]
+
+
+def _get_slot_target_minute(room_id: str, now_jst: datetime, slot_key: str, min_m: int, max_m: int) -> int:
+    seed = f"{room_id}:{now_jst.strftime('%Y-%m-%d')}:{slot_key}".encode("utf-8")
+    digest = int(hashlib.sha256(seed).hexdigest(), 16)
+    span = max(1, max_m - min_m + 1)
+    return min_m + (digest % span)
+
+
+def _get_current_proactive_slot(now_jst: datetime, room_id: str = "") -> tuple[str, str] | None:
     date_str = now_jst.strftime("%Y-%m-%d")
     h = now_jst.hour
+    m = now_jst.minute
 
-    if 7 <= h < 8:
-        return f"{date_str}_07_08_morning", "morning"
-    if 9 <= h < 10:
-        return f"{date_str}_09_10", "normal"
-    if 12 <= h < 13:
-        return f"{date_str}_12_13", "normal"
-    if 15 <= h < 16:
-        return f"{date_str}_15_16", "normal"
-    if 18 <= h < 20:
-        return f"{date_str}_18_20", "normal"
-    if 22 <= h < 23:
-        return f"{date_str}_22_23_goodnight", "goodnight"
+    for key, start_h, end_h, min_m, max_m in PROACTIVE_SLOT_DEFS:
+        if start_h <= h < end_h:
+            target_m = _get_slot_target_minute(room_id or "default", now_jst, key, min_m, max_m)
+            if m < target_m:
+                return None
+            if key == "morning":
+                return f"{date_str}_07_08_morning", "morning"
+            if key == "goodnight":
+                return f"{date_str}_22_23_goodnight", "goodnight"
+            return f"{date_str}_{start_h:02d}_{end_h:02d}", "normal"
     return None
+
+
+def _estimate_user_length_guidance(user_text: str) -> str:
+    length = len((user_text or "").strip())
+    lines = len([ln for ln in (user_text or "").splitlines() if ln.strip()])
+    if length <= 15 and lines <= 1:
+        return "相手が短めなので、こちらも1〜75文字程度で短く返すこと（怒っている時や答えたくない時は一言だけでもOK）。"
+    if length <= 60:
+        return "相手は軽めの温度なので、2〜4行（60〜150文字）を目安にテンポよく返すこと。"
+    if length <= 180:
+        return "相手の文量に合わせて、120〜240文字程度で自然に応答すること。"
+    return "相手が長文なので、要点を受け止めつつ200〜340文字程度で読みやすくまとめること。"
+
+
+def _pick_non_repeating_proactive_seed(mem: dict, history_deque: deque | None, now_jst: datetime) -> tuple[str, str, list[str]]:
+    recent_assistant = []
+    if history_deque:
+        recent_assistant = [
+            m.get("content", "") for m in list(history_deque)[-20:] if m.get("role") == "assistant"
+        ]
+    used_meta = mem.get("proactive_history") or []
+    recent_themes = {x.get("theme") for x in used_meta[-10:] if isinstance(x, dict)}
+    recent_openers = {x.get("opener") for x in used_meta[-6:] if isinstance(x, dict)}
+
+    theme_pool = [t for t in PROACTIVE_THEMES if t not in recent_themes] or PROACTIVE_THEMES
+    opener_pool = [o for o in PROACTIVE_OPENERS if o not in recent_openers] or PROACTIVE_OPENERS
+
+    day_seed = int(hashlib.md5(f"{now_jst.strftime('%Y-%m-%d-%H')}:{mem.get('room_id','')}".encode()).hexdigest(), 16)
+    theme = theme_pool[day_seed % len(theme_pool)]
+    opener = opener_pool[(day_seed // 7) % len(opener_pool)]
+    return theme, opener, recent_assistant[-8:]
+
+
+def _reduce_repetitive_emojis(text: str, recent_assistant_texts: list[str] | None = None) -> str:
+    if not text:
+        return text
+    recent_joined = "\n".join(recent_assistant_texts or [])
+    if recent_joined.count("💦") >= 2:
+        text = text.replace("💦", "")
+    if recent_joined.count("✨") >= 2:
+        text = text.replace("✨", "")
+    text = re.sub(r"([💦✨🎀☕️🍮🎧🌙☀️🍜🍣🎶🍀🫠👀💭🍓]) +", r" ", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
 
 
 def _has_koki_in_room(mem: dict) -> bool:
@@ -1414,53 +1501,66 @@ def _generate_proactive_message_sync(
     now_jst: datetime,
     special_instruction: str | None = None,
     slot_type: str = "normal",
-) -> str:
-    topics = [t.get("summary", "") for t in (mem.get("topic_summaries") or [])[-15:] if isinstance(t, dict)]
+    history_deque: deque | None = None,
+) -> tuple[str, str, str]:
+    topics = [t.get("summary", "") for t in (mem.get("topic_summaries") or [])[-10:] if isinstance(t, dict)]
+    theme, opener, recent_assistant = _pick_non_repeating_proactive_seed(mem, history_deque, now_jst)
+
+    length_choices = [
+        "超短め（1〜75文字程度）",
+        "短め（2〜3行・70〜120文字）",
+        "普通（3〜5行・120〜200文字）",
+        "少し長め（5〜7行・200〜280文字）",
+    ]
+    length_rule = random.choices(length_choices, weights=[0.25, 0.35, 0.25, 0.15], k=1)[0]
+
+    common_anti_bot = f"""
+【厳守：BOT感・重複の排除】
+- 「そういえば」「ちなみに」「ところで」「みんなはどう？」の連発は禁止。
+- 直近の自分の発言と似た切り出し・同じオチ・同じ絵文字（特に💦や✨）は使わない。
+- 冒頭の定型挨拶や、末尾の定型結び（「よかったら教えてね」等）は付けず、言い切るところで終える。
+- 今回の長さ目安：{length_rule}
+- 今回の切り口：{opener}
+- 直近の自分の発言（被り禁止）：
+{chr(10).join(recent_assistant) if recent_assistant else "なし"}
+"""
 
     if special_instruction:
         task_prompt = f"""
-あなたは今、ルームのメンバー全員に向けて以下の特別な挨拶を送ります：
+ルームのメンバー全員に向けて以下の特別な挨拶を送ってください：
 ・{special_instruction}
-・北九州での日常や等身大の自然な言葉で、ルームのみんなに軽く会話を振る感じで150〜250文字程度で。
+・{length_rule}で、北九州の空気感も交えて自然に。
+{common_anti_bot}
 """
     elif slot_type == "morning":
         task_prompt = f"""
-あなたは今、朝（7:00〜8:00）のおはようのあいさつをルームに送ります。
-- 「おはよう！」のあいさつを明るく自然に伝える。
-- 今日の予定や朝ごはん、天気・季節感、ルームでの最近の話題などを軽く絡めて、メンバーに「みんなは今日どんな感じ？」のように会話を振る。
-- 100〜220文字程度で自然に。
-
+朝のあいさつをルームに送ってください。
+- 毎回「おはよう！」から始めなくてもOK。
+- 今回のテーマ案：{theme}
+- ニュース見出しは無理に使わず、合う時だけ軽く触れる。
+{common_anti_bot}
 過去の話題:
 {chr(10).join(topics) if topics else "なし"}
-
-ネットの話題・旬のニュース見出し:
-{chr(10).join(news_titles) if news_titles else "取得なし"}
 """
     elif slot_type == "goodnight":
         task_prompt = f"""
-あなたは今、夜（22:00〜23:00）のおやすみのメッセージを送ります。
-- 今日1日のお疲れさまや、ルームでの話題・今日の自分のこと（チャッキーの日常やレッスンなど）を軽く添えつつ、あたたかく「おやすみ」を伝える。
-- 100〜200文字程度で自然に。
-
+夜のおやすみメッセージをルームに送ってください。
+- 今日の余韻や眠気を軽く滲ませつつ、{length_rule}で。
+{common_anti_bot}
 過去の話題:
 {chr(10).join(topics) if topics else "なし"}
 """
     else:
         task_prompt = f"""
-あなたは今、ルームに自発的に話題を振ります。
-以下の3つの中から一番自然で盛り上がりそうなものを1つ模索して選んでください：
-1. ルームでの過去の話題の補足や掘り下げ
-2. ネットでの話題・旬のニュース見出しへの感想や問いかけ
-3. チャッキー自身のこと（北九州での日常・純喫茶・ダンスやレッスン・季節感など）
-
-- 一方的な独り言で終わらせず、ルームのメンバーに「みんなはどう思う？」「〇〇はどうしてる？」と自然に会話を振る形にする。
-- 押し付けがましくせず、100〜250文字程度で自然に。
-
+ルームに自発的にひとこと送ってください。
+- 今回のテーマ案：{theme}
+- 質問で締める必要はない。独り言や感想で終わってもOK。
+{common_anti_bot}
 過去の話題:
 {chr(10).join(topics) if topics else "なし"}
 
-ネットの話題・旬のニュース見出し:
-{chr(10).join(news_titles) if news_titles else "取得なし"}
+ニュース見出し（参考のみ）:
+{chr(10).join(news_titles[:3]) if news_titles else "なし"}
 """
 
     prompt = f"{build_system_prompt(mem, now_jst)}\n\n{task_prompt}".strip()
@@ -1468,7 +1568,8 @@ def _generate_proactive_message_sync(
     res = _generate_content_sync(
         contents=prompt,
         config=types.GenerateContentConfig(
-            max_output_tokens=700,
+            max_output_tokens=650,
+            temperature=1.05,
             response_mime_type="application/json",
             response_schema=ProactiveMessagePayload,
         ),
@@ -1476,9 +1577,10 @@ def _generate_proactive_message_sync(
     )
     data = _parse_gemini_json(res, context="proactive_talk")
     msg = _extract_reply_from_payload(data, res)
+    msg = _reduce_repetitive_emojis(msg, recent_assistant)
     if not msg:
         logger.warning("Proactive JSON had no reply key: keys=%s", list(data.keys()))
-    return msg
+    return msg, theme, opener
 
 
 def _generate_followup_message_sync(
@@ -1626,23 +1728,25 @@ async def _send_proactive_with_retry(
     now_jst: datetime,
     special_instruction: str | None = None,
     slot_type: str = "normal",
-) -> str | None:
+    history_deque: deque | None = None,
+) -> tuple[str, str, str] | None:
     """エラーがあったら最大5回リトライして自発メッセージを生成・送信"""
     last_exc: Exception | None = None
     for attempt in range(PROACTIVE_MAX_RETRIES + 1):
         try:
-            msg = await asyncio.to_thread(
+            msg, theme, opener = await asyncio.to_thread(
                 _generate_proactive_message_sync,
                 mem,
                 news_titles,
                 now_jst,
                 special_instruction,
                 slot_type,
+                history_deque,
             )
             if not msg:
                 raise ValueError("Generated proactive message is empty")
             await line_bot_api.push_message(room_id, TextSendMessage(text=msg))
-            return msg
+            return msg, theme, opener
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1682,10 +1786,6 @@ async def proactive_talk_worker() -> None:
         await _process_pending_followups(now_utc, now_jst)
 
         special_event = _get_special_greeting_event(now_jst)
-        slot_info = _get_current_proactive_slot(now_jst)
-
-        if not special_event and not slot_info:
-            continue
 
         db_room_ids = await asyncio.to_thread(_db_list_room_ids_sync)
         room_ids = set(room_memories_cache.keys()) | set(db_room_ids) | {
@@ -1696,18 +1796,28 @@ async def proactive_talk_worker() -> None:
             try:
                 mem = await get_room_memory(room_id)
                 greetings = mem.setdefault("last_greetings", {})
+                history = conversation_histories.setdefault(room_id, deque(maxlen=MAX_HISTORY))
 
                 if special_event:
                     greeting_key, greeting_desc = special_event
                     if not greetings.get(greeting_key):
-                        msg = await _send_proactive_with_retry(
-                            room_id, mem, [], now_jst, special_instruction=greeting_desc, slot_type="special"
+                        sent = await _send_proactive_with_retry(
+                            room_id,
+                            mem,
+                            [],
+                            now_jst,
+                            special_instruction=greeting_desc,
+                            slot_type="special",
+                            history_deque=history,
                         )
-                        if msg:
-                            history = conversation_histories.setdefault(room_id, deque(maxlen=MAX_HISTORY))
+                        if sent:
+                            msg, theme, opener = sent
                             history.append({"role": "assistant", "content": f"[{format_jst_clock()}] {msg}"})
                             greetings[greeting_key] = now_jst.isoformat()
                             mem["last_proactive_at"] = now_jst.isoformat()
+                            hist_meta = list(mem.get("proactive_history") or [])
+                            hist_meta.append({"theme": theme, "opener": opener, "at": now_jst.isoformat()})
+                            mem["proactive_history"] = hist_meta[-20:]
                             room_memories_cache[room_id] = mem
                             await asyncio.to_thread(_db_upsert_room_memory_sync, mem)
                             proactive_max = _roll_followup_max_count("proactive")
@@ -1723,6 +1833,7 @@ async def proactive_talk_worker() -> None:
                             logger.info("Special greeting sent: room_id=%s key=%s", str(room_id)[:12], greeting_key)
                     continue
 
+                slot_info = _get_current_proactive_slot(now_jst, room_id=room_id)
                 if not slot_info:
                     continue
                 current_slot, slot_type = slot_info
@@ -1741,16 +1852,25 @@ async def proactive_talk_worker() -> None:
                     continue
 
                 news_titles = [] if slot_type == "goodnight" else await asyncio.to_thread(_fetch_latest_news_sync, 5)
-                msg = await _send_proactive_with_retry(
-                    room_id, mem, news_titles, now_jst, special_instruction=None, slot_type=slot_type
+                sent = await _send_proactive_with_retry(
+                    room_id,
+                    mem,
+                    news_titles,
+                    now_jst,
+                    special_instruction=None,
+                    slot_type=slot_type,
+                    history_deque=history,
                 )
-                if not msg:
+                if not sent:
                     continue
 
-                history = conversation_histories.setdefault(room_id, deque(maxlen=MAX_HISTORY))
+                msg, theme, opener = sent
                 history.append({"role": "assistant", "content": f"[{format_jst_clock()}] {msg}"})
                 mem["last_proactive_at"] = now_jst.isoformat()
                 mem["last_proactive_slot"] = current_slot
+                hist_meta = list(mem.get("proactive_history") or [])
+                hist_meta.append({"theme": theme, "opener": opener, "at": now_jst.isoformat()})
+                mem["proactive_history"] = hist_meta[-20:]
                 room_memories_cache[room_id] = mem
                 await asyncio.to_thread(_db_upsert_room_memory_sync, mem)
                 proactive_max = _roll_followup_max_count("proactive")
@@ -1927,7 +2047,7 @@ def _generate_search_ack_sync(conversation, room_memory, user_text: str) -> str:
 {user_text}
 
 ルール:
-- 25〜60文字程度の自然な女の子らしい口調（「え？〇〇？いいよー、ちょっと待っててね！」「いま調べてくるから少し待ってね！」など、相手の質問内容を自然に拾う）。
+- 1〜60文字程度の自然な口調（テンプレの「調べますね」等を固定せず、相手の言葉にさらっと反応する）。
 - 答えの中身や推測はまだ言わない。
 - 「笑」「(笑)」「w」「草」は付けない。
 - 挨拶文や説明、JSON、引用符は付けず、送る本文だけを出力する。
@@ -2113,11 +2233,13 @@ def call_gemini_chat_api(conversation, room_memory, sleep_note="", user_text="",
                 "最新情報や確定値が必要な場合は断定せず、確認できなかった旨を自然に伝えてください。"
             )
 
+    length_guidance = "\n\n【今回の返信尺の調整】\n・" + _estimate_user_length_guidance(user_text or "")
     response = _generate_content_sync(
         contents=gemini_contents,
         config=types.GenerateContentConfig(
-            system_instruction=system_instruction + search_note,
+            system_instruction=system_instruction + search_note + length_guidance,
             max_output_tokens=800,
+            temperature=0.95,
             response_mime_type="application/json",
             response_schema=ChatReplyPayload,
         ),
@@ -2128,7 +2250,8 @@ def call_gemini_chat_api(conversation, room_memory, sleep_note="", user_text="",
         result = _parse_gemini_json(response, context="chat_reply")
         should_reply = bool(result.get("should_reply", False))
         quote_reply = bool(result.get("quote_reply", False))
-        reply = sanitize_reply_text(str(result.get("reply") or ""))
+        recent_bot_msgs = [m.get("content", "") for m in conversation[-8:] if m.get("role") == "assistant"]
+        reply = _reduce_repetitive_emojis(sanitize_reply_text(str(result.get("reply") or "")), recent_bot_msgs)
         return {"should_reply": should_reply, "quote_reply": quote_reply, "reply": reply}
     except ValueError:
         raw_fallback = _strip_code_fences(getattr(response, "text", None) or "")
@@ -2362,7 +2485,6 @@ async def handle_callback(request: Request):
             continue
 
         # 検索が必要な質問かつクールダウン外なら、AI生成の一次回答を先に送る
-        # ※ Gemini API は model ターン末尾を拒否するため、本回答用の履歴スナップショットを先に控える
         gemini_history = list(history)
         sent_search_ack = False
         ack_note = ""
@@ -2403,7 +2525,7 @@ async def handle_callback(request: Request):
             else:
                 wishlist_last_sent_turn[chat_id] = current_turn
 
-        # 一次回答を送っていない場合のみ、5〜20秒の間を空けて人間らしく送信
+        # 一次回答を送っていない場合のみ、少し間を空けて人間らしく送信
         if not sent_search_ack:
             delay_sec = random.uniform(REPLY_DELAY_MIN_SECONDS, REPLY_DELAY_MAX_SECONDS)
             logger.info("Delaying reply by %.1fs: room_id=%s", delay_sec, str(chat_id)[:12])
@@ -2432,6 +2554,7 @@ async def handle_callback(request: Request):
             logger.exception("LINE reply failed")
 
     return "OK"
+
 
 @app.get("/health")
 def health():
