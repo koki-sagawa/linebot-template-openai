@@ -1,0 +1,29 @@
+name: Send New Year Image to LINE
+
+on:
+  schedule:
+    # 毎日 JST 0:04 (UTC 15:04) に実行。不要になったらこのワークフローを無効化/削除
+    - cron: '4 15 * * *'
+  workflow_dispatch:
+
+jobs:
+  broadcast:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Image via LINE Messaging API
+        env:
+          TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          IMAGE_URL: "https://raw.githubusercontent.com/koki-sagawa/linebot-template-openai/main/newyear2027.jpg"
+        run: |
+          curl -f -sS -X POST https://api.line.me/v2/bot/message/broadcast \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -d '{
+              "messages": [
+                {
+                  "type": "image",
+                  "originalContentUrl": "'"${IMAGE_URL}"'",
+                  "previewImageUrl": "'"${IMAGE_URL}"'"
+                }
+              ]
+            }'
