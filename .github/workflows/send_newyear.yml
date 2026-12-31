@@ -1,29 +1,38 @@
-name: Send New Year Image to LINE
+name: Send New Year Image to LINE Groups
 
 on:
-  schedule:
-    # 毎日 JST 0:04 (UTC 15:04) に実行。不要になったらこのワークフローを無効化/削除
-    - cron: '4 15 * * *'
   workflow_dispatch:
 
 jobs:
-  broadcast:
+  push_groups:
     runs-on: ubuntu-latest
     steps:
-      - name: Send Image via LINE Messaging API
+      - name: Push Image to LINE Groups
         env:
           TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           IMAGE_URL: "https://raw.githubusercontent.com/koki-sagawa/linebot-template-openai/main/newyear2027.jpg"
         run: |
-          curl -f -sS -X POST https://api.line.me/v2/bot/message/broadcast \
-            -H "Content-Type: application/json" \
-            -H "Authorization: Bearer ${TOKEN}" \
-            -d '{
-              "messages": [
-                {
-                  "type": "image",
-                  "originalContentUrl": "'"${IMAGE_URL}"'",
-                  "previewImageUrl": "'"${IMAGE_URL}"'"
-                }
-              ]
-            }'
+          set -euo pipefail
+          GROUP_IDS=(
+            "C0078dfa1b44a5a5910e88a0128852b98"
+            "C91bf71427650b36552a6c1459def55d8"
+            "Cbece24810da8abf8eb193976c8d3dc21"
+          )
+
+          for gid in "${GROUP_IDS[@]}"; do
+            echo "Sending to ${gid}..."
+            curl -f -sS -X POST https://api.line.me/v2/bot/message/push \
+              -H "Content-Type: application/json" \
+              -H "Authorization: Bearer ${TOKEN}" \
+              -d '{
+                "to": "'"${gid}"'",
+                "messages": [
+                  {
+                    "type": "image",
+                    "originalContentUrl": "'"${IMAGE_URL}"'",
+                    "previewImageUrl": "'"${IMAGE_URL}"'"
+                  }
+                ]
+              }'
+            echo ""
+          done
