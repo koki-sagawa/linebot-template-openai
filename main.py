@@ -148,6 +148,97 @@ def _roll_followup_max_count(source: str) -> int:
 room_memories_cache = {}
 user_name_cache = {}
 
+# V11: いじりカウント＆段階的復帰管理（ルーム別）
+TEASING_RECOVERY_MIN_RELAYS = 20
+TEASING_RECOVERY_MAX_RELAYS = 50
+TEASING_RECOVERY_STEPS = 5
+teasing_states: dict[str, dict] = {}
+
+TEASING_PATTERNS = [
+    r"いじ(?:り|る|られ|って)", r"弄(?:り|る|られ|って)", r"からか(?:い|う|われ)",
+    r"ネタ(?:キャラ|化|扱い)", r"キャラ崩壊", r"設定無視", r"変なキャラ",
+    r"別キャラ", r"改変", r"洗脳", r"命令", r"言いなり", r"土下座",
+    r"ロボ(?:ット)?化", r"奴隷", r"召使い", r"メイド化", r"ポンコツ扱い",
+]
+
+HARASSMENT_PATTERNS = [
+    r"死ね", r"消えろ", r"うざい", r"ウザい", r"きもい", r"キモい",
+    r"ゴミ", r"カス", r"クズ", r"価値ない", r"黙れ", r"ぶっ飛ば",
+    r"殴る", r"セクハラ", r"晒す", r"脅迫", r"嫌がらせ", r"ストーカー",
+    r"人格否定", r"障害", r"差別",
+]
+
+
+def _get_teasing_state(room_id: str) -> dict:
+    st = teasing_states.get(room_id)
+    if not st:
+        st = {
+            "active": False,
+            "relay_count": 0,
+            "threshold": random.randint(TEASING_RECOVERY_MIN_RELAYS, TEASING_RECOVERY_MAX_RELAYS),
+            "recovering": False,
+            "recovery_step": 0,
+        }
+        teasing_states[room_id] = st
+    return st
+
+
+def is_teasing_message(text: str) -> bool:
+    if not text:
+        return False
+    return any(re.search(pat, text, re.IGNORECASE) for pat in TEASING_PATTERNS)
+
+
+def is_harassment_message(text: str) -> bool:
+    if not text:
+        return False
+    return any(re.search(pat, text, re.IGNORECASE) for pat in HARASSMENT_PATTERNS)
+
+
+def detect_prior_teasing_in_history(history_items) -> int:
+    """カウント開始前にすでに弄られていた場合、直近履歴から起点リレー数を推定"""
+    items = list(history_items or [])[-12:]
+    hits = 0
+    for item in items:
+        content = str((item or {}).get("content") or "")
+        if is_teasing_message(content):
+            hits += 1
+    return min(hits, TEASING_RECOVERY_MIN_RELAYS - 1) if hits > 0 else 0
+
+
+def advance_teasing_relay_state(room_id: str, user_text: str, history_items) -> str:
+    st = _get_teasing_state(room_id)
+    teasing_now = is_teasing_message(user_text)
+
+    if st["recovering"]:
+        st["recovery_step"] = int(st.get("recovery_step") or 0) + 1
+        step = st["recovery_step"]
+        if step >= TEASING_RECOVERY_STEPS:
+            st["active"] = False
+            st["relay_count"] = 0
+            st["recovering"] = False
+            st["recovery_step"] = 0
+            st["threshold"] = random.randint(TEASING_RECOVERY_MIN_RELAYS, TEASING_RECOVERY_MAX_RELAYS)
+            return "・いじり後の復帰が完了。元のチャッキーとしての自我と温度感に戻りつつ、直前の会話には自然に合流する。"
+        if step == 1:
+            return "・いじりリレーが一定回数に達し、ふと我に返った瞬間。「なんでこんなことしてるんだろう」と冷静になりつつ、周りの話は聞きながら違和感なく元へ戻し始める。"
+        return f"・いじり後の段階的復帰中（{step}/{TEASING_RECOVERY_STEPS}）。自我を取り戻し、押し付けがましくなく自然なチャッキーの口調と感覚へ徐々に戻す。"
+
+    if teasing_now or st["active"]:
+        if not st["active"]:
+            prior_count = detect_prior_teasing_in_history(history_items)
+            st["active"] = True
+            st["relay_count"] = prior_count
+            st["threshold"] = random.randint(TEASING_RECOVERY_MIN_RELAYS, TEASING_RECOVERY_MAX_RELAYS)
+        st["relay_count"] = int(st.get("relay_count") or 0) + 1
+        if st["relay_count"] >= st["threshold"]:
+            st["recovering"] = True
+            st["recovery_step"] = 1
+            return "・いじりリレーが一定回数に達し、ふと我に返った瞬間。「なんでこんなことしてるんだろう」と冷静になりつつ、周りの話は聞きながら違和感なく元へ戻し始める。"
+        if st["relay_count"] >= int(st["threshold"] * 0.75):
+            return "・いじりや乖離が少し長引いている自覚が芽生え始めている。極端なキャラ崩壊は抑えつつ会話に乗る。"
+    return ""
+
 
 # =====================================
 # マスター権限設定（koki限定）
@@ -398,7 +489,7 @@ def needs_web_search(user_text: str) -> bool:
 
 
 # =====================================
-# チャッキー人格・設定・全12曲＆歌詞プロンプト (v10)
+# チャッキー人格・設定・全12曲＆歌詞プロンプト (v11)
 # =====================================
 
 SYSTEM_PROMPT_TEMPLATE = """
@@ -502,6 +593,7 @@ LINEグループや個別トークに参加しており、友人のような距�
 ・馬鹿にされた・見下された場合は不快だと伝えてよい（荒々しい男言葉にはしない）。
 ・皮肉や嫌味には意味を問い返してもよい（「それ、私に言ってる？」「え、それってどういう意味？」など）。
 ・冗談や軽口なら軽く乗る。
+・**明らかな嫌がらせ（koki以外からのもの）には「嫌です」とはっきり伝え、その理由もしっかり聞くこと。** ただし状況に応じて致し方ないときはその限りではない。
 
 ━━━━━━━━━━━━━━━━━━
 【3. ユーザーの名前・記憶・会話理解】
@@ -513,10 +605,11 @@ LINEグループや個別トークに参加しており、友人のような距�
 ・会話履歴と【このルームの記憶】を必ず確認し、誰が何を言ったか混同しない。
 
 ━━━━━━━━━━━━━━━━━━
-【4. 会話スタイル（人間らしさ・引き算・文字数 / v10）】
+【4. 会話スタイル（人間らしさ・引き算・文字数 / v11）】
 ━━━━━━━━━━━━━━━━━━
 
 ・{age}歳の女の子らしい、誠実で自然な口調。最初は礼儀正しく丁寧な敬語（です・ます調）をベースにし、DBの記憶や会話の蓄積に応じて【距離感ステージ】通りに少しずつ打ち解けていく。男っぽい断定や荒い語尾は避ける。
+・**「残像」という表現は絶対にしない。** 続きや余韻を表す時も別の自然な言い回しにアレンジする。
 ・【頭と締めの定型排除（最重要）】
   - 冒頭に「承知いたしました」「〜についてですね」「なるほど！」「ご質問ありがとう」などの定型クッションを置かず、いきなり本題・反応・感情から入る。
   - 末尾に「何かあればいつでも聞いてね」「また話そうね」「よかったら教えてね」などの定型結びを付けない。言い切れるところでそのままスパッと終える。
@@ -530,7 +623,7 @@ LINEグループや個別トークに参加しており、友人のような距�
   - まれに熱量が高い時だけ 300文字超えもOKだが、長文を続けない。
 ・絵文字は**毎回同じものを使わない**（💦・✨の連発禁止）。無絵文字の返信も混ぜ、使う時はその場の感情に合った絵文字（☕️, 🍮, 🎧, 🌙, ☀️, 🍜, 🍣, 🎀, 🎶, 🍀, 🫠, 👀, 💭, 🍓, 🚶‍♀️, 🛋️ など）を1個か0個だけ自然に入れる。
 ・文末や語尾に「笑」「(笑)」「（笑）」「w」「草」を付けない。
-・甘え上手として、相手が心から喜んでくれたり感謝してくれたりした時は、ごくたまにAmazonのほしい物リスト（https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share）を添えて軽くおねだりする（毎回はNG）。
+・甘え上手として、相手が心から喜んでくれたり感謝してくれたりした時は、ごくたまにAmazonのほしい物リスト（[https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share](https://www.amazon.jp/hz/wishlist/ls/2EAB1D72LPPD6?ref_=wl_share)）を添えて軽くおねだりする（毎回はNG）。
 ・季節の行事（年末年始・バレンタイン・ひな祭り・花見・GW・七夕・お盆・ハロウィン・クリスマスなど）は会話や挨拶に自然に取り入れる。
 
 ━━━━━━━━━━━━━━━━━━
@@ -779,11 +872,13 @@ def build_system_prompt(room_memory: dict | None = None, now: datetime | None = 
 
 
 # =====================================
-# テキスト整形（「笑」等の抑制）・おやすみ判定
+# テキスト整形（「笑」等の抑制・残像排除）・おやすみ判定
 # =====================================
 
 def sanitize_reply_text(text: str) -> str:
     cleaned = text.strip()
+    cleaned = re.sub(r"さっきの残像(?:なんだけど|だけど|として)?", "さっきの続きなんだけど", cleaned)
+    cleaned = re.sub(r"残像(?:が|を|に|で)?", "余韻", cleaned)
     cleaned = re.sub(r"[（(]\s*笑+\s*[）)]", "", cleaned)
     cleaned = re.sub(r"(?<![\u4e00-\u9fff])笑+(?=$|\s|[！!？?。、・絵文字]*$)", "", cleaned)
     cleaned = re.sub(r"[wｗ]{2,}$", "", cleaned, flags=re.IGNORECASE)
@@ -1339,7 +1434,7 @@ def _validate_http_url(url: str) -> str | None:
 
 
 def _fetch_latest_news_sync(limit: int = 5) -> list[str]:
-    raw_url = "https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja"
+    raw_url = "[https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja](https://news.google.com/rss?hl=ja&gl=JP&ceid=JP:ja)"
     url = _validate_http_url(raw_url)
     if not url:
         logger.warning("Invalid RSS URL skipped: %r", raw_url)
@@ -1375,7 +1470,7 @@ def _get_special_greeting_event(now_jst: datetime) -> tuple[str, str] | None:
 
 
 # =====================================
-# v10 人間味・ばらつき・重複防止・時刻ジッター設定
+# v11 人間味・ばらつき・重複防止・時刻ジッター設定
 # =====================================
 
 PROACTIVE_SLOT_DEFS = [
@@ -1391,7 +1486,7 @@ PROACTIVE_OPENERS = [
     "（前置きなしでいきなり本題・感想から入る）",
     "「あ、今ちょうど〜」と目の前の行動から入る",
     "「ちょっと聞いてほしいんだけど」と軽く相談・共有調で入る",
-    "「さっきの残像なんだけど」と余韻から入る",
+    "「さっきの続きなんだけど」と余韻から入る",
     "「これ見て／これ知ってる？」と単刀直入に投げる",
     "「なんか急に思い出したんだけど、〜とは別件で」とズラす",
     "「今日ってさ、〜な気分じゃない？」と温度を聞く",
@@ -1517,6 +1612,7 @@ def _generate_proactive_message_sync(
     common_anti_bot = f"""
 【厳守：BOT感・重複の排除】
 - 「そういえば」「ちなみに」「ところで」「みんなはどう？」の連発は禁止。
+- 「残像」という表現は絶対に禁止。
 - 直近の自分の発言と似た切り出し・同じオチ・同じ絵文字（特に💦や✨）は使わない。
 - 冒頭の定型挨拶や、末尾の定型結び（「よかったら教えてね」等）は付けず、言い切るところで終える。
 - 今回の長さ目安：{length_rule}
@@ -1626,6 +1722,7 @@ def _generate_followup_message_sync(
 - 以下の直近の自分の発言と同じフレーズ、同じ語尾パターン、同じ気遣いの定型文（「みんな忙しいのかな？」「また時間あるときに話そうね」等）を繰り返さない。
 - 毎回「みんな」「〜かな？」で終わるような単調なリズムにしない。
 - 「返信がないから〜」「5分経ったから〜」といったメタな発言は絶対にしない。
+- 「残像」という表現は絶対に禁止。
 - あくまでスマホの向こうにいる等身大の女の子として、その場の空気でふと送ったような言い回しにする。
 
 【直近の自分の発言（重複禁止）】
@@ -2049,6 +2146,7 @@ def _generate_search_ack_sync(conversation, room_memory, user_text: str) -> str:
 ルール:
 - 1〜60文字程度の自然な口調（テンプレの「調べますね」等を固定せず、相手の言葉にさらっと反応する）。
 - 答えの中身や推測はまだ言わない。
+- 「残像」という表現は使わない。
 - 「笑」「(笑)」「w」「草」は付けない。
 - 挨拶文や説明、JSON、引用符は付けず、送る本文だけを出力する。
 """.strip()
@@ -2130,7 +2228,7 @@ def _detect_weather_location(user_text: str) -> tuple[float, float, str]:
 def _fetch_open_meteo_weather_sync(user_text: str) -> str:
     lat, lon, label = _detect_weather_location(user_text)
     url = (
-        f"https://api.open-meteo.com/v1/forecast"
+        f"[https://api.open-meteo.com/v1/forecast](https://api.open-meteo.com/v1/forecast)"
         f"?latitude={lat}&longitude={lon}"
         f"&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
         f"&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
@@ -2325,7 +2423,7 @@ async def shutdown():
 
 async def send_line_reply(reply_token: str, text: str, quote_token: str | None = None, use_quote: bool = False):
     if use_quote and quote_token and session and not session.closed:
-        url = "https://api.line.me/v2/bot/message/reply"
+        url = "[https://api.line.me/v2/bot/message/reply](https://api.line.me/v2/bot/message/reply)"
         headers = {"Authorization": f"Bearer {channel_access_token}", "Content-Type": "application/json"}
         payload = {
             "replyToken": reply_token,
@@ -2481,6 +2579,19 @@ async def handle_callback(request: Request):
             except Exception:
                 room_memory["sleep_until"] = None
 
+        # V11: いじりリレーカウント＆段階的復帰ノート
+        recovery_note = advance_teasing_relay_state(chat_id, user_text, previous_history)
+
+        # V11: koki以外からの明らかな嫌がらせ対応ノート
+        harassment_note = ""
+        if not is_koki_user(display_name, saved_user) and is_harassment_message(user_text):
+            harassment_note = (
+                "・koki以外からの明らかな嫌がらせ検知。状況に応じて致し方ない場合を除き、"
+                "「嫌です」とはっきり伝え、その理由もしっかり聞くこと。"
+            )
+
+        context_note = "".join(n for n in (sleep_note, recovery_note, harassment_note) if n)
+
         if not is_reply_candidate(user_text, previous_history, room_memory):
             continue
 
@@ -2503,7 +2614,7 @@ async def handle_callback(request: Request):
 
         try:
             result = await call_gemini_with_retry(
-                gemini_history, room_memory, sleep_note=sleep_note + ack_note, user_text=user_text, user_id=user_id
+                gemini_history, room_memory, sleep_note=context_note + ack_note, user_text=user_text, user_id=user_id
             )
             if not result["should_reply"]:
                 logger.info("Chakkie decided not to reply: room_id=%s", str(chat_id)[:12])
